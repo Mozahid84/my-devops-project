@@ -7,6 +7,26 @@
 # adds what the preinstall RPM doesn't: storage layout, swap, name resolution,
 # THP, firewall and SELinux.
 
+# CentOS 8 is EOL: mirrorlist.centos.org no longer resolves, so every dnf
+# call fails with "Cannot prepare internal mirrorlist". Point the stock repos
+# at vault.centos.org (8.5.2111 is the final release there).
+- name: Repoint EOL CentOS 8 repos at vault.centos.org
+  shell: |
+    set -e
+    changed=0
+    for f in /etc/yum.repos.d/CentOS-Linux-*.repo; do
+      if grep -q '^mirrorlist=' "$f"; then
+        sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
+               -e 's|^#\?baseurl=http://mirror.centos.org|baseurl=https://vault.centos.org|' "$f"
+        changed=1
+      fi
+    done
+    [ "$changed" = 1 ] && dnf -q clean all && echo CHANGED || true
+  register: centos_vault
+  changed_when: "'CHANGED' in centos_vault.stdout"
+  when: ansible_distribution == 'CentOS' and ansible_distribution_major_version == '8'
+  tags: [prep, packages]
+
 - name: Assert the dedicated /u01 data disk is mounted
   command: findmnt -n {{ u01_mount }}
   changed_when: false
