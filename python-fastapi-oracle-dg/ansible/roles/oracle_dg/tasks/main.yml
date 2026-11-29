@@ -1,0 +1,47 @@
+---
+# Main task file for embedded oracle_dg role
+
+- name: Include host prep tasks
+  include_tasks: prep.yml
+  tags:
+    - always
+
+- name: Include software staging tasks
+  include_tasks: stage_software.yml
+  tags:
+    - always
+
+- name: Include software install tasks
+  include_tasks: install_software.yml
+  tags:
+    - always
+
+- name: Include listener tasks
+  include_tasks: listener.yml
+  tags:
+    - always
+
+- name: Include primary database tasks
+  include_tasks: primary_db.yml
+  tags:
+    - always
+
+- name: Include standby prep tasks
+  include_tasks: standby_prep.yml
+  tags:
+    - always
+
+- name: Include standby duplication tasks
+  include_tasks: duplicate_standby.yml
+  tags:
+    - always
+
+- name: Include Data Guard broker tasks
+  include_tasks: dataguard_broker.yml
+  tags:
+    - always
+
+- name: Include validation tasks
+  include_tasks: validate.yml
+  tags:
+    - always

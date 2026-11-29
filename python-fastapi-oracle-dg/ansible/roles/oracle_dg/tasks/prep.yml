@@ -1,0 +1,159 @@
+---
+# OS-level prep for the RPM-based Oracle 19c install. Runs on both vm3 and vm4.
+#
+# oracle-database-preinstall-19c does the heavy lifting the zip-based design
+# did by hand (oracle user, oinstall/dba/oper/backupdba/dgdba/kmdba/racdba
+# groups, sysctl kernel params, /etc/security/limits.d) -- so this file only
+# adds what the preinstall RPM doesn't: storage layout, swap, name resolution,
+# THP, firewall and SELinux.
+
+- name: Assert the dedicated /u01 data disk is mounted
+  command: findmnt -n {{ u01_mount }}
+  changed_when: false
+  register: u01_mounted
+  failed_when: u01_mounted.rc != 0
+  tags: [prep, storage]
+
+- name: Create the physical Oracle directory on /u01 and the /opt/oracle mount point
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - "{{ oracle_bind_source }}"
+    - "{{ oracle_base }}"
+  tags: [prep, storage]
+
+# The Oracle RPM is not relocatable (always /opt/oracle) and the root FS on
+# these VMs is only ~18 GB, so put /opt/oracle physically on the 40 GB /u01
+# disk via a bind mount. x-systemd.requires-mounts-for orders it after /u01.
+- name: Bind-mount /u01/oracle onto /opt/oracle (persistent)
+  mount:
+    src: "{{ oracle_bind_source }}"
+    path: "{{ oracle_base }}"
+    fstype: none
+    opts: "bind,x-systemd.requires-mounts-for={{ u01_mount }}"
+    state: mounted
+  tags: [prep, storage]
+
+- name: Check for the extra swapfile
+  stat:
+    path: "{{ oracle_swapfile }}"
+  register: swapfile_stat
+  tags: [prep, swap]
+
+- name: Create the extra swapfile (Oracle wants swap >= RAM on small hosts)
+  shell: |
+    set -e
+    dd if=/dev/zero of={{ oracle_swapfile }} bs=1M count={{ oracle_swapfile_mb }} status=none
+    chmod 600 {{ oracle_swapfile }}
+    mkswap {{ oracle_swapfile }}
+  when: not swapfile_stat.stat.exists
+  tags: [prep, swap]
+
+- name: Register the swapfile in fstab
+  mount:
+    src: "{{ oracle_swapfile }}"
+    path: none
+    fstype: swap
+    opts: sw
+    state: present
+  tags: [prep, swap]
+
+- name: Enable the swapfile now
+  shell: swapon --show=NAME --noheadings | grep -qx '{{ oracle_swapfile }}' || swapon {{ oracle_swapfile }}
+  changed_when: false
+  tags: [prep, swap]
+
+- name: Make both Data Guard hosts resolvable by name on each other
+  lineinfile:
+    path: /etc/hosts
+    regexp: '^{{ hostvars[item].ansible_host | regex_escape }}\s'
+    line: "{{ hostvars[item].ansible_host }} {{ hostvars[item].vmware_name }}"
+  loop: "{{ groups['oracle_servers'] }}"
+  tags: [prep, network]
+
+- name: Install the Oracle 19c preinstall RPM (user, groups, sysctl, limits, deps)
+  dnf:
+    name: "{{ oracle_preinstall_rpm_url }}"
+    state: present
+    disable_gpg_check: yes
+  tags: [prep, packages]
+
+- name: Install extra OS packages
+  dnf:
+    name: "{{ oracle_required_packages }}"
+    state: present
+  tags: [prep, packages]
+
+- name: Ensure the oracle user is in every OS group the role expects
+  user:
+    name: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    groups: "{{ oracle_extra_groups | join(',') }}"
+    append: yes
+  tags: [prep, users]
+
+- name: Set the oracle user's password (lab convenience for su - oracle)
+  user:
+    name: "{{ oracle_user }}"
+    password: "{{ oracle_pwd | password_hash('sha512') }}"
+    update_password: on_create
+  tags: [prep, users]
+
+- name: Hand /opt/oracle (bind mount) and the stage dir to the oracle user
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    mode: '0775'
+  loop:
+    - "{{ oracle_base }}"
+    - "{{ oracle_stage_dir }}"
+  tags: [prep, directories]
+
+# The original design rewrote GRUB_CMDLINE_LINUX with a hardcoded value,
+# which would drop whatever root=/resume=/rd.lvm args the host already boots
+# with. grubby appends the one argument to every installed kernel instead.
+- name: Check whether transparent_hugepage=never is already on the kernel cmdline config
+  shell: grubby --info=ALL | grep -q 'transparent_hugepage=never'
+  register: thp_configured
+  failed_when: false
+  changed_when: false
+  tags: [prep, kernel]
+
+- name: Disable transparent huge pages at boot (grubby)
+  command: grubby --update-kernel=ALL --args=transparent_hugepage=never
+  when: thp_configured.rc != 0
+  tags: [prep, kernel]
+
+- name: Disable transparent huge pages for the running kernel too
+  shell: |
+    for f in enabled defrag; do
+      echo never > /sys/kernel/mm/transparent_hugepage/$f
+    done
+  changed_when: false
+  tags: [prep, kernel]
+
+- name: Check firewalld status
+  command: systemctl is-active firewalld
+  register: firewalld_status
+  failed_when: false
+  changed_when: false
+  tags: [prep, firewall]
+
+- name: Open Oracle listener port in firewalld
+  firewalld:
+    port: "{{ listener_port }}/tcp"
+    permanent: yes
+    immediate: yes
+    state: enabled
+  when: firewalld_status.stdout | trim == 'active'
+  tags: [prep, firewall]
+
+- name: Set SELinux to permissive (lab simplification, matches design doc's "keep it simple" choice)
+  selinux:
+    policy: targeted
+    state: permissive
+  tags: [prep, selinux]

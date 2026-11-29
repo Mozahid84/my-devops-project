@@ -1,0 +1,23 @@
+LISTENER =
+  (DESCRIPTION_LIST =
+    (DESCRIPTION =
+      (ADDRESS = (PROTOCOL = TCP)(HOST = {{ ansible_host }})(PORT = {{ listener_port }}))
+      (ADDRESS = (PROTOCOL = IPC)(KEY = EXTPROC1))
+    )
+  )
+
+SID_LIST_LISTENER =
+  (SID_LIST =
+    (SID_DESC =
+      (GLOBAL_DBNAME = {{ db_unique_name }}_DGMGRL)
+      (SID_NAME = {{ oracle_sid }})
+      (ORACLE_HOME = {{ oracle_home }})
+    )
+    (SID_DESC =
+      (GLOBAL_DBNAME = {{ db_unique_name }})
+      (SID_NAME = {{ oracle_sid }})
+      (ORACLE_HOME = {{ oracle_home }})
+    )
+  )
+
+ADR_BASE_LISTENER = {{ oracle_base }}

@@ -1,0 +1,25 @@
+---
+- name: Configure the Data Guard broker
+  hosts: oracle_servers
+  become: yes
+  gather_facts: yes
+
+  pre_tasks:
+    - name: Verify the listener is reachable on each host before configuring the broker
+      wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ listener_port }}"
+        timeout: 30
+      tags:
+        - dataguard
+
+  tasks:
+    - name: Configure Data Guard broker and validate
+      include_role:
+        name: oracle_dg
+        tasks_from: "{{ item }}"
+      loop:
+        - dataguard_broker.yml
+        - validate.yml
+      tags:
+        - dataguard

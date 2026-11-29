@@ -1,0 +1,66 @@
+---
+# Build the Data Guard broker configuration. Runs from vm3 only -- dgmgrl
+# commands against the primary propagate the configuration to both sides,
+# the same way `CREATE AVAILABILITY GROUP` only runs on the MSSQL primary.
+
+- name: Check whether a broker configuration already exists
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ primary_db_unique_name | upper }} "SHOW CONFIGURATION"
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+  register: dg_config_check
+  when: inventory_hostname == 'vm3'
+  changed_when: false
+  failed_when: false
+  tags:
+    - dataguard_broker
+
+- name: Create the broker configuration
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ primary_db_unique_name | upper }} <<EOF
+    CREATE CONFIGURATION '{{ dg_config_name }}' AS PRIMARY DATABASE IS '{{ primary_db_unique_name }}' CONNECT IDENTIFIER IS '{{ primary_db_unique_name | upper }}';
+    ADD DATABASE '{{ standby_db_unique_name }}' AS CONNECT IDENTIFIER IS '{{ standby_db_unique_name | upper }}';
+    ENABLE CONFIGURATION;
+    EXIT;
+    EOF
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+  when: inventory_hostname == 'vm3' and 'ORA-16532' in dg_config_check.stdout   # ORA-16532: no broker configuration exists
+  changed_when: true
+  tags:
+    - dataguard_broker
+
+- name: Set the configured protection mode
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ primary_db_unique_name | upper }} \
+      "EDIT CONFIGURATION SET PROTECTION MODE AS {{ dg_protection_mode }}"
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+  when: inventory_hostname == 'vm3'
+  changed_when: true
+  tags:
+    - dataguard_broker
+
+- name: Wait for the standby to report as a valid broker member
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ primary_db_unique_name | upper }} \
+      "SHOW DATABASE '{{ standby_db_unique_name }}'"
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+  register: standby_broker_status
+  retries: 12
+  delay: 10
+  until: "'SUCCESS' in standby_broker_status.stdout"
+  when: inventory_hostname == 'vm3'
+  changed_when: false
+  tags:
+    - dataguard_broker
+    - verify

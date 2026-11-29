@@ -1,0 +1,8 @@
+---
+# Oracle Data Guard role handlers
+
+- name: restart oracle listener
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: "{{ oracle_home }}/bin/lsnrctl restart {{ listener_name }}"
+  failed_when: false

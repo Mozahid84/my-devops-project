@@ -1,0 +1,5 @@
+db_name={{ db_name }}
+db_unique_name={{ standby_db_unique_name }}
+control_files='{{ db_data_dir }}/{{ db_name }}/control01.ctl'
+audit_file_dest='{{ oracle_base }}/admin/{{ oracle_sid }}/adump'
+diagnostic_dest={{ oracle_base }}

@@ -1,0 +1,20 @@
+---
+- name: Duplicate the standby database from the primary
+  hosts: oracle_servers
+  become: yes
+  gather_facts: yes
+
+  tasks:
+    - name: Show standby status
+      debug:
+        msg: "Processing {{ inventory_hostname }} for standby duplication"
+
+    - name: Run standby prep and duplication tasks
+      include_role:
+        name: oracle_dg
+        tasks_from: "{{ item }}"
+      loop:
+        - standby_prep.yml
+        - duplicate_standby.yml
+      tags:
+        - standby

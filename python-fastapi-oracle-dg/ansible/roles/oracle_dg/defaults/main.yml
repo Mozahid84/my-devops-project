@@ -1,0 +1,63 @@
+---
+# Default variables for embedded Oracle Data Guard role
+#
+# Install method: Oracle's 19c RPM (oracle-database-ee-19c-1.0-1.x86_64.rpm),
+# NOT the LINUX.X64_193000_db_home.zip + runInstaller path. The RPM is not
+# relocatable -- it always installs under /opt/oracle -- so prep.yml bind-mounts
+# /u01/oracle (the dedicated 40 GB data disk) onto /opt/oracle first, keeping
+# software + datafiles off the small root filesystem.
+
+oracle_version: "19.3.0.0.0"
+oracle_rpm_name: "oracle-database-ee-19c-1.0-1.x86_64.rpm"
+oracle_rpm_package: "oracle-database-ee-19c"
+oracle_preinstall_rpm_url: "https://yum.oracle.com/repo/OracleLinux/OL8/appstream/x86_64/getPackage/oracle-database-preinstall-19c-1.0-2.el8.x86_64.rpm"
+local_software_dir: "./software"          # controller-side; deployer passes an absolute path
+oracle_stage_dir: "/u01/stage"
+
+u01_mount: "/u01"
+oracle_bind_source: "/u01/oracle"          # physical location of everything under /opt/oracle
+oracle_swapfile: "/u01/swapfile"           # extra swap so total swap >= RAM (Oracle prereq)
+oracle_swapfile_mb: 2048
+
+oracle_user: "oracle"
+oracle_group: "oinstall"
+oracle_extra_groups:                       # all created by oracle-database-preinstall-19c
+  - dba
+  - oper
+  - backupdba
+  - dgdba
+  - kmdba
+  - racdba
+oracle_base: "/opt/oracle"                 # fixed by the RPM
+oracle_home: "/opt/oracle/product/19c/dbhome_1"   # fixed by the RPM
+oracle_inventory_dir: "/opt/oracle/oraInventory"  # fixed by the RPM
+
+db_name: "orcl"
+primary_db_unique_name: "orcl_p"
+standby_db_unique_name: "orcl_s"
+oracle_sid: "orcl"
+oracle_pdb_name: "orclpdb1"
+listener_name: "LISTENER"
+listener_port: 1521
+
+oracle_pwd: "OracleStr0ng!Passw0rd"          # SYS/SYSTEM password, also DG broker password
+character_set: "AL32UTF8"
+db_storage_type: "FS"                          # filesystem storage, not ASM -- simplest for a 2-node lab
+db_data_dir: "/opt/oracle/oradata"
+db_fra_dir: "/opt/oracle/fast_recovery_area"
+db_fra_size_mb: 10240                           # 40 GB disk: ~7 GB software + ~4 GB DB + FRA
+redo_log_size_mb: 200
+db_total_memory_mb: 1536                        # SGA+PGA; minimum-resource lab on 4 GB VMs
+standby_redo_log_count: 4                       # primary's own log count + 1, standard DG sizing rule
+
+dg_config_name: "orcl_dg"
+dg_protection_mode: "MaxPerformance"            # async, no dedicated network -- see design doc
+local_cert_relay_dir: "./backups/oracle_dg_relay"   # password file + tnsnames relay, same pattern as MSSQL AG certs
+
+# Extra packages on top of what oracle-database-preinstall-19c pulls in.
+oracle_required_packages:
+  - unzip
+  - zip
+  - net-tools
+  - sysstat
+  - policycoreutils-python-utils

@@ -1,0 +1,54 @@
+---
+- name: Provision Oracle 19c hosts and create the primary database
+  hosts: oracle_servers
+  become: yes
+  gather_facts: yes
+
+  pre_tasks:
+    - name: Display deployment information
+      debug:
+        msg: |
+          Deploying Oracle 19c to {{ inventory_hostname }}
+          Role: {{ oracle_role }}
+          IP Address: {{ ansible_host }}
+          OS: {{ ansible_os_family }}
+      tags:
+        - always
+
+    - name: Validate system requirements
+      assert:
+        that:
+          - ansible_os_family == "RedHat"
+          - ansible_distribution_major_version == "8"
+        fail_msg: "This role requires a RHEL-compatible 8.x host"
+      tags:
+        - always
+
+  tasks:
+    - name: Run host prep, software staging, install, listener, and primary DB tasks
+      include_role:
+        name: oracle_dg
+        tasks_from: "{{ item }}"
+      loop:
+        - prep.yml
+        - stage_software.yml
+        - install_software.yml
+        - listener.yml
+        - primary_db.yml
+      tags:
+        - site
+
+  post_tasks:
+    - name: Create summary report
+      copy:
+        content: |
+          Oracle 19c Deployment Report
+          ================================
+          Deployment Date: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+          Role: {{ oracle_role }}
+          Oracle Version: {{ oracle_version }}
+          Status: SUCCESS
+        dest: /tmp/oracle_deployment_{{ inventory_hostname }}.txt
+      tags:
+        - always

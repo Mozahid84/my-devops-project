@@ -1,0 +1,94 @@
+---
+# Stage + install the Oracle 19c EE RPM. Runs on both vm3 and vm4.
+#
+# Replaces the zip design's stage_software.yml + runInstaller/orainstRoot.sh/
+# root.sh steps: the RPM's own %post scriptlets lay down ORACLE_HOME and
+# register the inventory, so there is no response file and no root script.
+#
+# Staging: if the RPM is already at {{ oracle_stage_dir }} on a host (e.g.
+# scp'd there directly), it is used as-is; otherwise it's relayed from the
+# controller's {{ local_software_dir }} -- the same controller-relay pattern
+# the MSSQL build uses for backup stripes and AG certificates.
+
+- name: Check whether the Oracle RPM is already installed
+  command: rpm -q {{ oracle_rpm_package }}
+  register: oracle_rpm_installed
+  failed_when: false
+  changed_when: false
+  tags: [install, software]
+
+- name: Check whether the RPM is already staged on this host
+  stat:
+    path: "{{ oracle_stage_dir }}/{{ oracle_rpm_name }}"
+    get_checksum: false
+  register: remote_rpm_stat
+  when: oracle_rpm_installed.rc != 0
+  tags: [install, software, stage]
+
+- name: Check the controller has the RPM when a host still needs it
+  stat:
+    path: "{{ local_software_dir }}/{{ oracle_rpm_name }}"
+    get_checksum: false
+  delegate_to: localhost
+  become: false
+  register: local_rpm_stat
+  when: oracle_rpm_installed.rc != 0 and not remote_rpm_stat.stat.exists
+  tags: [install, software, stage]
+
+- name: Fail early with a clear message if the RPM isn't anywhere
+  assert:
+    that:
+      - local_rpm_stat.stat.exists
+    fail_msg: >-
+      {{ oracle_rpm_name }} is neither staged at {{ oracle_stage_dir }} on
+      {{ inventory_hostname }} nor present at {{ local_software_dir }} on the
+      controller. Download it from Oracle (needs an Oracle account) and put it
+      in one of those places first.
+  when: oracle_rpm_installed.rc != 0 and not remote_rpm_stat.stat.exists
+  tags: [install, software, stage]
+
+- name: Relay the RPM from the controller to this host (2.7 GB, slow)
+  copy:
+    src: "{{ local_software_dir }}/{{ oracle_rpm_name }}"
+    dest: "{{ oracle_stage_dir }}/{{ oracle_rpm_name }}"
+    mode: '0644'
+  when: oracle_rpm_installed.rc != 0 and not remote_rpm_stat.stat.exists
+  tags: [install, software, stage]
+
+- name: Install the Oracle 19c EE RPM (takes several minutes)
+  dnf:
+    name: "{{ oracle_stage_dir }}/{{ oracle_rpm_name }}"
+    state: present
+    disable_gpg_check: yes
+  when: oracle_rpm_installed.rc != 0
+  tags: [install, software]
+
+- name: Verify sqlplus is present after install
+  stat:
+    path: "{{ oracle_home }}/bin/sqlplus"
+  register: sqlplus_check
+  tags: [install, verify]
+
+- name: Assert install succeeded
+  assert:
+    that:
+      - sqlplus_check.stat.exists
+    fail_msg: "{{ oracle_home }}/bin/sqlplus not found -- the RPM install did not complete successfully."
+  tags: [install, verify]
+
+# CV_ASSUME_DISTID: base 19.3 predates EL8 and its prereq checks (dbca/netca)
+# can refuse an unknown distro; telling it OL7.8 is Oracle's documented workaround.
+- name: Set oracle user's shell environment (.bash_profile)
+  blockinfile:
+    path: "/home/{{ oracle_user }}/.bash_profile"
+    marker: "# {mark} ANSIBLE MANAGED BLOCK - oracle env"
+    block: |
+      export ORACLE_BASE={{ oracle_base }}
+      export ORACLE_HOME={{ oracle_home }}
+      export ORACLE_SID={{ oracle_sid }}
+      export PATH=$ORACLE_HOME/bin:$PATH
+      export LD_LIBRARY_PATH=$ORACLE_HOME/lib:$LD_LIBRARY_PATH
+      export CV_ASSUME_DISTID=OL7
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+  tags: [install, env]

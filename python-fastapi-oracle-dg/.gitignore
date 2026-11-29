@@ -1,0 +1,12 @@
+.env
+logs/
+backups/
+software/
+venv/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.rpm
+*.zip
+id_rsa*

@@ -1,0 +1,19 @@
+{{ primary_db_unique_name | upper }} =
+  (DESCRIPTION =
+    (ADDRESS = (PROTOCOL = TCP)(HOST = {{ hostvars['vm3'].ansible_host }})(PORT = {{ listener_port }}))
+    (CONNECT_DATA =
+      (SERVER = DEDICATED)
+      (SERVICE_NAME = {{ primary_db_unique_name }})
+      (UR = A)
+    )
+  )
+
+{{ standby_db_unique_name | upper }} =
+  (DESCRIPTION =
+    (ADDRESS = (PROTOCOL = TCP)(HOST = {{ hostvars['vm4'].ansible_host }})(PORT = {{ listener_port }}))
+    (CONNECT_DATA =
+      (SERVER = DEDICATED)
+      (SERVICE_NAME = {{ standby_db_unique_name }})
+      (UR = A)
+    )
+  )

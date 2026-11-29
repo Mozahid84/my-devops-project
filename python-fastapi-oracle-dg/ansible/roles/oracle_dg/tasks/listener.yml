@@ -1,0 +1,59 @@
+---
+# Configure and start the TNS listener. Runs on both vm3 and vm4.
+
+- name: Ensure network/admin directory exists
+  file:
+    path: "{{ oracle_home }}/network/admin"
+    state: directory
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    mode: '0755'
+  tags:
+    - listener
+
+- name: Render listener.ora
+  template:
+    src: listener.ora.j2
+    dest: "{{ oracle_home }}/network/admin/listener.ora"
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    mode: '0644'
+  vars:
+    db_unique_name: "{{ (inventory_hostname == 'vm3') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+  notify: restart oracle listener
+  tags:
+    - listener
+
+- name: Render tnsnames.ora
+  template:
+    src: tnsnames.ora.j2
+    dest: "{{ oracle_home }}/network/admin/tnsnames.ora"
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    mode: '0644'
+  tags:
+    - listener
+
+- name: Flush handlers to apply listener config
+  meta: flush_handlers
+  tags:
+    - listener
+
+- name: Check listener status
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: "{{ oracle_home }}/bin/lsnrctl status {{ listener_name }}"
+  register: lsnrctl_status
+  failed_when: false
+  changed_when: false
+  tags:
+    - listener
+    - verify
+
+- name: Start listener if not already running
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: "{{ oracle_home }}/bin/lsnrctl start {{ listener_name }}"
+  when: "'STATUS of the LISTENER' not in lsnrctl_status.stdout"
+  tags:
+    - listener

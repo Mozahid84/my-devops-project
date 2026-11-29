@@ -1,0 +1,66 @@
+---
+# Populate the standby via RMAN active database duplication -- pulls
+# datafiles directly over the network from the primary, no manual backup/
+# restore step and no controller relay for the database itself (unlike the
+# MSSQL build's striped-backup transfer).
+
+- name: Check whether duplication has already completed
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s sys/'{{ oracle_pwd }}'@{{ standby_db_unique_name | upper }} as sysdba <<'EOF'
+    SET HEADING OFF
+    SELECT database_role FROM v$database;
+    EXIT;
+    EOF
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+  register: standby_role_check
+  when: inventory_hostname == 'vm4'
+  changed_when: false
+  failed_when: false
+  tags:
+    - duplicate
+
+- name: Run RMAN duplication (FROM ACTIVE DATABASE FOR STANDBY)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/rman TARGET sys/'{{ oracle_pwd }}'@{{ primary_db_unique_name | upper }} \
+                    AUXILIARY sys/'{{ oracle_pwd }}'@{{ standby_db_unique_name | upper }} <<'EOF'
+    DUPLICATE TARGET DATABASE FOR STANDBY FROM ACTIVE DATABASE
+    SPFILE
+      SET db_unique_name='{{ standby_db_unique_name }}'
+      SET fal_server='{{ primary_db_unique_name | upper }}'
+      SET standby_file_management='AUTO'
+      SET dg_broker_start='TRUE'
+      SET audit_file_dest='{{ oracle_base }}/admin/{{ standby_db_unique_name }}/adump'
+      SET control_files='{{ db_data_dir }}/{{ db_name }}/control01.ctl'
+    NOFILENAMECHECK;
+    EXIT;
+    EOF
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+  register: duplicate_result
+  # (was a quoted string -> always truthy -> duplicate re-ran on every rerun)
+  when: inventory_hostname == 'vm4' and 'PHYSICAL STANDBY' not in standby_role_check.stdout
+  changed_when: true
+  tags:
+    - duplicate
+
+- name: Start managed recovery (redo apply) on the standby
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    ALTER DATABASE RECOVER MANAGED STANDBY DATABASE USING CURRENT LOGFILE DISCONNECT;
+    EXIT;
+    EOF
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  when: inventory_hostname == 'vm4' and duplicate_result is changed   # broker manages apply on reruns
+  changed_when: true
+  tags:
+    - duplicate
+    - apply

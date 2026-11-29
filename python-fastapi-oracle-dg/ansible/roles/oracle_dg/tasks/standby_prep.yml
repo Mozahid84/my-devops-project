@@ -1,0 +1,100 @@
+---
+# Bring up a bare "shell" instance on the standby so RMAN has something to
+# duplicate into. No database exists here yet -- just enough of an instance
+# for AUXILIARY connections to attach to.
+
+- name: Check whether the standby has already been duplicated
+  stat:
+    path: "{{ oracle_home }}/dbs/spfile{{ oracle_sid }}.ora"
+  when: inventory_hostname == 'vm4'
+  register: standby_spfile_stat
+  tags:
+    - standby_prep
+
+- name: Create adump directory
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    mode: '0750'
+  loop:   # parents explicitly, so they're oracle-owned rather than root-owned
+    - "{{ oracle_base }}/admin"
+    - "{{ oracle_base }}/admin/{{ oracle_sid }}"
+    - "{{ oracle_base }}/admin/{{ oracle_sid }}/adump"
+    - "{{ oracle_base }}/admin/{{ standby_db_unique_name }}"
+    - "{{ oracle_base }}/admin/{{ standby_db_unique_name }}/adump"
+    - "{{ db_data_dir }}"
+    - "{{ db_fra_dir }}"
+  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  tags:
+    - standby_prep
+
+- name: Create datafile directory
+  file:
+    path: "{{ db_data_dir }}/{{ db_name }}"
+    state: directory
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    mode: '0750'
+    recurse: yes
+  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  tags:
+    - standby_prep
+
+- name: Render minimal standby init file
+  template:
+    src: init_standby.ora.j2
+    dest: "{{ oracle_home }}/dbs/init{{ oracle_sid }}.ora"
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    mode: '0640'
+  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  tags:
+    - standby_prep
+
+- name: Copy the primary's password file onto the standby
+  copy:
+    src: "{{ local_cert_relay_dir }}/orapw{{ oracle_sid }}"
+    dest: "{{ oracle_home }}/dbs/orapw{{ oracle_sid }}"
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    mode: '0640'
+  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  tags:
+    - standby_prep
+    - relay
+
+- name: Start the standby instance nomount
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    STARTUP NOMOUNT PFILE='{{ oracle_home }}/dbs/init{{ oracle_sid }}.ora';
+    EXIT;
+    EOF
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  changed_when: true
+  tags:
+    - standby_prep
+
+- name: Verify the standby instance responds over its TNS alias
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s sys/'{{ oracle_pwd }}'@{{ standby_db_unique_name | upper }} as sysdba <<'EOF'
+    SELECT status FROM v$instance;
+    EXIT;
+    EOF
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+  register: standby_tns_check
+  when: inventory_hostname == 'vm4'
+  changed_when: false
+  failed_when: "'STARTED' not in standby_tns_check.stdout and 'MOUNTED' not in standby_tns_check.stdout and 'OPEN' not in standby_tns_check.stdout"
+  tags:
+    - standby_prep
+    - verify

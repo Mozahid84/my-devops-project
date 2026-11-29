@@ -1,0 +1,78 @@
+---
+# Read-only verification -- run on both hosts, no writes. Mirrors the
+# MSSQL build's ag_status.yml equivalent.
+
+- name: Check instance role and open mode
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT database_role || ',' || open_mode || ',' || protection_mode FROM v$database;
+    EXIT;
+    EOF
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  register: db_role_check
+  changed_when: false
+  tags:
+    - validate
+
+- name: Display instance role and open mode
+  debug:
+    msg: "{{ inventory_hostname }}: {{ db_role_check.stdout | trim }}"
+  tags:
+    - validate
+
+- name: Check apply lag (standby only, harmless no-op on primary)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT name || '=' || value || unit FROM v$dataguard_stats WHERE name IN ('apply lag','transport lag');
+    EXIT;
+    EOF
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  register: lag_check
+  changed_when: false
+  tags:
+    - validate
+
+- name: Display lag
+  debug:
+    msg: "{{ inventory_hostname }}: {{ lag_check.stdout_lines }}"
+  tags:
+    - validate
+
+- name: Full broker configuration status (from vm3 only, broker sees both sides)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ primary_db_unique_name | upper }} "SHOW CONFIGURATION VERBOSE"
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+  register: broker_status
+  when: inventory_hostname == 'vm3'
+  changed_when: false
+  tags:
+    - validate
+
+- name: Display broker configuration status
+  debug:
+    msg: "{{ broker_status.stdout_lines }}"
+  when: inventory_hostname == 'vm3'
+  tags:
+    - validate
+
+- name: Assert overall configuration status is SUCCESS
+  assert:
+    that:
+      - "'SUCCESS' in broker_status.stdout"
+    fail_msg: "Broker configuration status is not SUCCESS -- see the debug output above for details."
+  when: inventory_hostname == 'vm3'
+  tags:
+    - validate
