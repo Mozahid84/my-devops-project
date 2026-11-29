@@ -104,3 +104,44 @@ def test_deploy_reset_baseline_sequence_stops_on_teardown_failure(monkeypatch):
         pass
 
     assert calls == ["teardown.yml"]
+
+
+def test_nonzero_playbook_exit_marks_task_failed(monkeypatch):
+    """run_playbook returns normally on rc!=0; the task must still end up 'failed', not 'success'."""
+    from app.deployer import AnsibleMssqlDeployer
+
+    deployer = AnsibleMssqlDeployer()
+    monkeypatch.setattr(deployer.ansible, "run_playbook", lambda *a, **k: {
+        "success": False, "return_code": 2, "playbook": "site.yml",
+        "stdout": "TASK [x]\nfatal: [vm1]: FAILED! => {\"msg\": \"boom\"}\n"})
+    task_id = deployer.start_task("install")
+    deployer.deploy_install(task_id)
+    task = deployer.get_history()[0]
+    assert task["status"] == "failed"
+    assert "rc=2" in task["error"] and "boom" in task["error"]
+
+
+def test_passwords_are_masked_in_run_results(monkeypatch, tmp_path):
+    import subprocess
+
+    runner = AnsibleRunner()
+    runner.playbook_dir = tmp_path
+    (tmp_path / "site.yml").write_text("---\n")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a[0], 0, stdout="cmd: sqlcmd -U sa -P 'S3cret!x'", stderr=""))
+    result = runner.run_playbook("site.yml", extra_vars={"sa_password": "S3cret!x", "mssql_port": 1433})
+    assert "S3cret!x" not in result["command"] + result["stdout"]
+    assert "1433" in result["command"]
+
+
+def test_runner_finds_ansible_next_to_python_without_venv_on_path(monkeypatch, tmp_path):
+    """uvicorn started as .venv/bin/uvicorn (venv not activated) must still find ansible-playbook."""
+    (tmp_path / "ansible-playbook").write_text("")
+    monkeypatch.setattr("app.ansible_runner.shutil.which", lambda name: None)
+    monkeypatch.setattr("app.ansible_runner.sys.executable", str(tmp_path / "python"))
+    assert AnsibleRunner()._resolve_command() == str(tmp_path / "ansible-playbook")
+
+
+def test_latest_logs_can_read_ansible_log(client):
+    assert client.get("/api/v1/logs/latest", params={"source": "nope"}).status_code == 400
+    assert client.get("/api/v1/logs/latest", params={"source": "ansible", "lines": 5}).status_code == 200

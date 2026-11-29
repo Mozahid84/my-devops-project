@@ -2493,9 +2493,9 @@ These are the fixes made while turning the plan into running code on
     only treated exceptions as failures. All four 2026-11-29 `site.yml`
     runs showed `success`, though three had failed. A result with
     `success: false` now sets `status: failed` with
-    `error: "<playbook> exited with rc=N: <last fatal line>"`. (Upstream
-    `python-fastapi-mssql/app/deployer.py` has the same bug for its
-    single-playbook endpoints. It isn't changed here.)
+    `error: "<playbook> exited with rc=N: <last fatal line>"`. The same
+    bug, together with fixes 15 (venv `PATH`), 19 and 20, was fixed in
+    `python-fastapi-mssql/` too (see its `CHANGELOG.md`).
 19. **SYS password in `/status`.** Both the `-e` JSON in `command` and
     ansible's `-v` output (`dbca -sysPassword '…'`) echoed it. Any
     extra-var whose name contains `pwd`/`password`/`secret` is now masked

@@ -32,6 +32,12 @@ class AnsibleRunner:
         if resolved:
             return resolved
 
+        # uvicorn started as .venv/bin/uvicorn without activating the venv:
+        # PATH lacks .venv/bin, but ansible-playbook sits next to the running python.
+        sibling = Path(sys.executable).parent / self.command
+        if sibling.exists():
+            return str(sibling)
+
         if os.name == "nt":
             scripts_dir = Path(sys.prefix) / "Scripts"
             candidate = scripts_dir / f"{self.command}.exe"
@@ -92,12 +98,22 @@ class AnsibleRunner:
             raise RuntimeError(f"Unable to launch Ansible: {exc}") from exc
         end_time = datetime.utcnow()
 
+        # Never echo passwords back through /status or /history: the -e JSON
+        # (sa_password) and ansible's -v "cmd" output both contain them.
+        secrets = [str(v) for k, v in (extra_vars or {}).items()
+                   if v and any(word in k.lower() for word in ("pwd", "password", "secret"))]
+
+        def mask(text: str) -> str:
+            for secret in secrets:
+                text = text.replace(secret, "********")
+            return text
+
         return {
             "playbook": str(playbook_path),
-            "command": " ".join(shlex.quote(part) for part in command),
+            "command": mask(" ".join(shlex.quote(part) for part in command)),
             "return_code": result.returncode,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
+            "stdout": mask(result.stdout),
+            "stderr": mask(result.stderr),
             "started_at": start_time.isoformat() + "Z",
             "completed_at": end_time.isoformat() + "Z",
             "duration_seconds": (end_time - start_time).total_seconds(),

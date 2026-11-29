@@ -235,6 +235,14 @@ genuinely separate/remote host, and its logs do require SSH.
   ```bash
   curl http://localhost:8000/api/v1/deploy/history | jq
   ```
+  A playbook that exits non-zero shows `"status": "failed"` with the exit code
+  and last `fatal:` line in `error` (before 2026-11-29 it was wrongly shown as
+  `success`). Passwords in `command`/`stdout` are masked as `********`.
+- **The same Ansible output from a browser** -- `GET /api/v1/logs/latest`
+  with `source=ansible` (Swagger) or:
+  ```bash
+  curl 'http://localhost:8000/api/v1/logs/latest?source=ansible&lines=50' | jq -r .logs
+  ```
 - **`python-fastapi-mssql/logs/app.log`** -- the FastAPI application log.
   This only has terse one-line request events and Python tracebacks on
   failure, *not* the Ansible command output -- check `ansible.log` for that.

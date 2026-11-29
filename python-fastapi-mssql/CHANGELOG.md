@@ -1,5 +1,36 @@
 # FastAPI MSSQL Ansible Integration Change Log
 
+## Task status, secret masking, and log access fixes (2026-11-29)
+Found while live-testing the sibling `python-fastapi-oracle-dg/` service (built
+from the same FastAPI skeleton) and ported back here. Unit-tested; not yet
+re-run against the lab VMs.
+
+- **Failed playbooks were reported as `success`.** `AnsibleRunner.run_playbook()`
+  returns normally when `ansible-playbook` exits non-zero, and
+  `AnsibleMssqlDeployer._run_task` only treated *exceptions* as failures, so
+  every single-playbook endpoint (`/install`, `/backup`, `/alwayson`,
+  `/failover`, `/sync-rebuild`, `/teardown`, ...) showed `status: success` in
+  `/status`/`/history` even when the run had a `fatal:`. (Multi-step sequences
+  -- `full-ag`, `rewind`, `reset-baseline` -- were unaffected: they already
+  raise `SequenceStepError`.) A result with `success: false` now sets
+  `status: failed` with `error: "<playbook> exited with rc=N: <last fatal line>"`.
+  The deployer also writes task running/succeeded/failed lines to `app.log`.
+- **SA password echoed in `/status`/`/history`.** The `-e` JSON in `command`
+  and ansible's `-v` output both contained `sa_password`. Any extra-var whose
+  name contains `pwd`/`password`/`secret` is now masked as `********` in
+  `command`/`stdout`/`stderr`. (`logs/ansible.log` on disk still has it.)
+- **`GET /api/v1/logs/latest?source=ansible`.** `/logs/latest` could only read
+  `app.log` (request events), which looks frozen during a long run; it now
+  takes `source=app|ansible`.
+- **`ansible-playbook` found beside the running Python.** Starting
+  `.venv/bin/uvicorn` without activating the venv previously failed every
+  deploy with `Ansible executable not found: ansible-playbook`, because only
+  `PATH` was searched.
+- Tests: `test_nonzero_playbook_exit_marks_task_failed`,
+  `test_passwords_are_masked_in_run_results`,
+  `test_runner_finds_ansible_next_to_python_without_venv_on_path`,
+  `test_latest_logs_can_read_ansible_log` (12 passed).
+
 ## Teardown, Rewind, and Reset-Baseline
 Added a reverse path to complement the forward `install`/`backup`/`alwayson`/
 `full-ag` flow, so the lab can be reset without SSHing in by hand: `POST
