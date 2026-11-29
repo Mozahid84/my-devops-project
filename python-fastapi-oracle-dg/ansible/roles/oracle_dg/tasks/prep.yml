@@ -34,11 +34,13 @@
   failed_when: u01_mounted.rc != 0
   tags: [prep, storage]
 
+# No mode/owner here: once bind-mounted, /u01/oracle and /opt/oracle are the
+# same inode, and the oracle-ownership task further down would fight a mode
+# set here on every rerun (both showed "changed" on a second run).
 - name: Create the physical Oracle directory on /u01 and the /opt/oracle mount point
   file:
     path: "{{ item }}"
     state: directory
-    mode: '0755'
   loop:
     - "{{ oracle_bind_source }}"
     - "{{ oracle_base }}"
