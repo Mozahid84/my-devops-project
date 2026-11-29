@@ -26,6 +26,14 @@ async def get_deployment_status():
     }
 
 
+@router.post("/prep")
+async def deploy_prep(background_tasks: BackgroundTasks):
+    """Host prep + Oracle RPM install on vm3 and vm4 (prep.yml) -- no listener/database"""
+    task_id = deployer.start_task("prep")
+    background_tasks.add_task(deployer.deploy_prep, task_id)
+    return {"status": "initiated", "task_id": task_id, "playbook": "prep.yml"}
+
+
 @router.post("/install")
 async def deploy_install(background_tasks: BackgroundTasks):
     """Provision both hosts and create the primary database.

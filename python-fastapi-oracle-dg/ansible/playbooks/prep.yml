@@ -1,0 +1,26 @@
+---
+# Host prep + Oracle software install only (no listener, no database).
+# Safe to rerun; site.yml repeats these steps idempotently before creating
+# the primary database.
+- name: Prepare Oracle 19c hosts and install the RPM
+  hosts: oracle_servers
+  become: yes
+  gather_facts: yes
+
+  pre_tasks:
+    - name: Validate system requirements
+      assert:
+        that:
+          - ansible_os_family == "RedHat"
+          - ansible_distribution_major_version == "8"
+          - ansible_memtotal_mb >= 3500
+        fail_msg: "Needs a RHEL-compatible 8.x host with ~4 GB RAM (found {{ ansible_memtotal_mb }} MB)"
+
+  tasks:
+    - name: Run host prep and software install
+      include_role:
+        name: oracle_dg
+        tasks_from: "{{ item }}"
+      loop:
+        - prep.yml
+        - install_software.yml

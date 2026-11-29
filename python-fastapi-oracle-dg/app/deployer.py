@@ -80,6 +80,9 @@ class AnsibleOracleDeployer:
                 results=getattr(exc, "results", None),
             )
 
+    def deploy_prep(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("prep.yml", extra_vars=self._build_extra_vars()))
+
     def deploy_site(self, task_id: str) -> None:
         self._run_task(task_id, lambda: self.ansible.run_playbook("site.yml", extra_vars=self._build_extra_vars()))
 
