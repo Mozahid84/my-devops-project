@@ -21,11 +21,16 @@
 # (The original design had no -useOMF and a hard-coded .../orcl/ path for the
 # standby redo logs that dbca never creates -- WHENEVER SQLERROR CONTINUE hid it.)
 # -archiveLogMode was dropped: it isn't a dbca 19c flag; -enableArchive is.
+# -J-Doracle.assistants.dbca.validate.ConfigurationParams=false skips dbca's
+# free-memory probe, which fails with [FATAL] [DBT-50000] "Unable to check for
+# available memory" on these 4 GB VMs when free RAM is low (seen live on
+# 2026-11-29). SGA+PGA size is still fixed by -totalMemory below.
 - name: Run dbca to create the primary database (silent)
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
     {{ oracle_home }}/bin/dbca -silent -createDatabase \
+      -J-Doracle.assistants.dbca.validate.ConfigurationParams=false \
       -templateName General_Purpose.dbc \
       -gdbname {{ db_name }} -sid {{ oracle_sid }} \
       -dbUniqueName {{ primary_db_unique_name }} \

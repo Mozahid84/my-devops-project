@@ -2,7 +2,7 @@
 from fastapi import APIRouter, HTTPException, status, BackgroundTasks
 import logging
 from app.config import settings
-from app.deployer import AnsibleOracleDeployer
+from app.deployer import AnsibleOracleDeployer, TaskConflictError
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -29,7 +29,10 @@ async def get_deployment_status():
 @router.post("/prep")
 async def deploy_prep(background_tasks: BackgroundTasks):
     """Host prep + Oracle RPM install on vm3 and vm4 (prep.yml) -- no listener/database"""
-    task_id = deployer.start_task("prep")
+    try:
+        task_id = deployer.start_task("prep")
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     background_tasks.add_task(deployer.deploy_prep, task_id)
     return {"status": "initiated", "task_id": task_id, "playbook": "prep.yml"}
 
@@ -54,6 +57,8 @@ async def deploy_install(background_tasks: BackgroundTasks):
             "estimated_duration_minutes": 60,
             "instructions": "Check /api/v1/deploy/status or /api/v1/deploy/history for progress",
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating deployment: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate deployment: {str(e)}")
@@ -83,6 +88,8 @@ async def deploy_standby(background_tasks: BackgroundTasks):
             ],
             "estimated_duration_minutes": 30,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating standby duplication: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate standby duplication: {str(e)}")
@@ -110,6 +117,8 @@ async def deploy_dataguard(background_tasks: BackgroundTasks):
                 "Verify broker status",
             ],
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating Data Guard configuration: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate Data Guard configuration: {str(e)}")
@@ -135,6 +144,8 @@ async def deploy_full_dg(background_tasks: BackgroundTasks):
             ],
             "estimated_duration_minutes": 120,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating full Data Guard workflow: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate full Data Guard workflow: {str(e)}")
@@ -155,6 +166,8 @@ async def deploy_validate(background_tasks: BackgroundTasks):
             "playbook": "validate.yml",
             "estimated_duration_minutes": 2,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating validation: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate validation: {str(e)}")

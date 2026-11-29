@@ -70,3 +70,29 @@ def test_runner_finds_ansible_next_to_python_without_venv_on_path(monkeypatch, t
     monkeypatch.setattr("app.ansible_runner.shutil.which", lambda name: None)
     monkeypatch.setattr("app.ansible_runner.sys.executable", str(tmp_path / "python"))
     assert AnsibleRunner()._resolve_command() == str(tmp_path / "ansible-playbook")
+
+
+def test_second_mutating_task_is_refused_while_one_is_active():
+    """Swagger double-click guard: a second host-mutating playbook must not start."""
+    from app.deployer import AnsibleOracleDeployer, TaskConflictError
+
+    deployer = AnsibleOracleDeployer()
+    first = deployer.start_task("site")
+    with pytest.raises(TaskConflictError):
+        deployer.start_task("site")
+    with pytest.raises(TaskConflictError):
+        deployer.start_task("standby")
+    deployer.start_task("validate")          # read-only is still allowed
+    deployer._update(first, status="failed")
+    deployer.start_task("site")              # free again once the first one ends
+
+
+def test_install_endpoint_returns_409_while_busy(client, monkeypatch):
+    from app.routes import deploy as deploy_routes
+
+    monkeypatch.setattr(deploy_routes.deployer, "_history", [])
+    monkeypatch.setattr(deploy_routes.deployer, "deploy_site", lambda task_id: None)   # never shell out
+    assert client.post("/api/v1/deploy/install").status_code == 200   # stays "queued": fake runner never updates it
+    response = client.post("/api/v1/deploy/install")
+    assert response.status_code == 409
+    assert "still" in response.json()["detail"]

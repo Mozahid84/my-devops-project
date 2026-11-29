@@ -24,8 +24,17 @@ class SequenceStepError(RuntimeError):
         self.results = results
 
 
+class TaskConflictError(RuntimeError):
+    """Raised by start_task when a host-mutating playbook is already queued/running."""
+
+
 class AnsibleOracleDeployer:
     """Deploy Oracle 19c + Data Guard using Ansible playbooks."""
+
+    # Every playbook except validate changes vm3/vm4. Two at once is never
+    # safe: a Swagger double-click on /install on 2026-11-29 started two
+    # site.yml runs 0.4 s apart, i.e. two concurrent dbca's for the same SID.
+    READ_ONLY_OPERATIONS = ("validate",)
 
     def __init__(self) -> None:
         self.ansible = AnsibleRunner()
@@ -33,8 +42,21 @@ class AnsibleOracleDeployer:
         self._lock = threading.Lock()
 
     def start_task(self, operation: str) -> str:
+        """Register a task; refuse (TaskConflictError) if it would overlap a mutating one.
+
+        Check and insert happen under one lock acquisition, so two near-
+        simultaneous requests can't both pass the check.
+        """
         task_id = str(uuid.uuid4())
-        self._record(
+        with self._lock:
+            if operation not in self.READ_ONLY_OPERATIONS:
+                for task in self._history:
+                    if task["status"] in ("queued", "running") and task["operation"] not in self.READ_ONLY_OPERATIONS:
+                        raise TaskConflictError(
+                            f"'{task['operation']}' (task {task['task_id']}) is still {task['status']} -- "
+                            f"wait for it to finish (GET /api/v1/deploy/status) before starting '{operation}'."
+                        )
+            self._history.insert(0,
             {
                 "task_id": task_id,
                 "operation": operation,
@@ -44,7 +66,7 @@ class AnsibleOracleDeployer:
                 "results": None,
                 "error": None,
             }
-        )
+            )
         return task_id
 
     def get_history(self) -> List[Dict]:

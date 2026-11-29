@@ -736,11 +736,16 @@ primary, and the broker on either side needs to reach the other for
 # (The original design had no -useOMF and a hard-coded .../orcl/ path for the
 # standby redo logs that dbca never creates -- WHENEVER SQLERROR CONTINUE hid it.)
 # -archiveLogMode was dropped: it isn't a dbca 19c flag; -enableArchive is.
+# -J-Doracle.assistants.dbca.validate.ConfigurationParams=false skips dbca's
+# free-memory probe, which fails with [FATAL] [DBT-50000] "Unable to check for
+# available memory" on these 4 GB VMs when free RAM is low (seen live on
+# 2026-11-29). SGA+PGA size is still fixed by -totalMemory below.
 - name: Run dbca to create the primary database (silent)
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
     {{ oracle_home }}/bin/dbca -silent -createDatabase \
+      -J-Doracle.assistants.dbca.validate.ConfigurationParams=false \
       -templateName General_Purpose.dbc \
       -gdbname {{ db_name }} -sid {{ oracle_sid }} \
       -dbUniqueName {{ primary_db_unique_name }} \
@@ -1701,8 +1706,17 @@ class SequenceStepError(RuntimeError):
         self.results = results
 
 
+class TaskConflictError(RuntimeError):
+    """Raised by start_task when a host-mutating playbook is already queued/running."""
+
+
 class AnsibleOracleDeployer:
     """Deploy Oracle 19c + Data Guard using Ansible playbooks."""
+
+    # Every playbook except validate changes vm3/vm4. Two at once is never
+    # safe: a Swagger double-click on /install on 2026-11-29 started two
+    # site.yml runs 0.4 s apart, i.e. two concurrent dbca's for the same SID.
+    READ_ONLY_OPERATIONS = ("validate",)
 
     def __init__(self) -> None:
         self.ansible = AnsibleRunner()
@@ -1710,8 +1724,21 @@ class AnsibleOracleDeployer:
         self._lock = threading.Lock()
 
     def start_task(self, operation: str) -> str:
+        """Register a task; refuse (TaskConflictError) if it would overlap a mutating one.
+
+        Check and insert happen under one lock acquisition, so two near-
+        simultaneous requests can't both pass the check.
+        """
         task_id = str(uuid.uuid4())
-        self._record(
+        with self._lock:
+            if operation not in self.READ_ONLY_OPERATIONS:
+                for task in self._history:
+                    if task["status"] in ("queued", "running") and task["operation"] not in self.READ_ONLY_OPERATIONS:
+                        raise TaskConflictError(
+                            f"'{task['operation']}' (task {task['task_id']}) is still {task['status']} -- "
+                            f"wait for it to finish (GET /api/v1/deploy/status) before starting '{operation}'."
+                        )
+            self._history.insert(0,
             {
                 "task_id": task_id,
                 "operation": operation,
@@ -1721,7 +1748,7 @@ class AnsibleOracleDeployer:
                 "results": None,
                 "error": None,
             }
-        )
+            )
         return task_id
 
     def get_history(self) -> List[Dict]:
@@ -1858,7 +1885,7 @@ Oracle equivalent of `deploy_full_ag`/`full-ag`.
 from fastapi import APIRouter, HTTPException, status, BackgroundTasks
 import logging
 from app.config import settings
-from app.deployer import AnsibleOracleDeployer
+from app.deployer import AnsibleOracleDeployer, TaskConflictError
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -1885,7 +1912,10 @@ async def get_deployment_status():
 @router.post("/prep")
 async def deploy_prep(background_tasks: BackgroundTasks):
     """Host prep + Oracle RPM install on vm3 and vm4 (prep.yml) -- no listener/database"""
-    task_id = deployer.start_task("prep")
+    try:
+        task_id = deployer.start_task("prep")
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     background_tasks.add_task(deployer.deploy_prep, task_id)
     return {"status": "initiated", "task_id": task_id, "playbook": "prep.yml"}
 
@@ -1910,6 +1940,8 @@ async def deploy_install(background_tasks: BackgroundTasks):
             "estimated_duration_minutes": 60,
             "instructions": "Check /api/v1/deploy/status or /api/v1/deploy/history for progress",
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating deployment: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate deployment: {str(e)}")
@@ -1939,6 +1971,8 @@ async def deploy_standby(background_tasks: BackgroundTasks):
             ],
             "estimated_duration_minutes": 30,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating standby duplication: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate standby duplication: {str(e)}")
@@ -1966,6 +2000,8 @@ async def deploy_dataguard(background_tasks: BackgroundTasks):
                 "Verify broker status",
             ],
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating Data Guard configuration: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate Data Guard configuration: {str(e)}")
@@ -1991,6 +2027,8 @@ async def deploy_full_dg(background_tasks: BackgroundTasks):
             ],
             "estimated_duration_minutes": 120,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating full Data Guard workflow: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate full Data Guard workflow: {str(e)}")
@@ -2011,6 +2049,8 @@ async def deploy_validate(background_tasks: BackgroundTasks):
             "playbook": "validate.yml",
             "estimated_duration_minutes": 2,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating validation: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate validation: {str(e)}")
@@ -2420,6 +2460,20 @@ These are the fixes made while turning the plan into running code on
     now an empty-default setting. Separately, `AnsibleRunner` now finds
     `ansible-playbook` next to the running Python, so starting
     `.venv/bin/uvicorn` without activating the venv works.
+16. **Swagger double-click → two concurrent `site.yml` runs** (found live).
+    Each `/install` click logged two requests about 1.3 s apart, and two
+    `ansible-playbook` processes ran `dbca` for the same SID 0.4 s apart. The
+    second one died with fix 17's error before touching any files. The first
+    carried on and built the database. `AnsibleOracleDeployer.start_task` now
+    checks for a queued/running mutating task and registers the new one
+    **under the same lock acquisition**. A second request gets **HTTP 409**
+    with the running task's id. Only `validate` is exempt. This is the same
+    idea as the MSSQL service's `ag_operation_in_progress()` guard, but
+    there every operation is guarded, not just the AG ones.
+17. **`[FATAL] [DBT-50000] Unable to check for available memory`** from
+    `dbca` when free RAM is low (here because of the duplicate run). dbca
+    now runs with `-J-Doracle.assistants.dbca.validate.ConfigurationParams=false`,
+    which skips that probe. SGA+PGA are still capped by `-totalMemory`.
 
 ## Live run log
 
@@ -2433,6 +2487,7 @@ These are the fixes made while turning the plan into running code on
 | 2026-11-29 | Verified by hand: `sqlplus -V` = 19.3.0.0.0, `/opt/oracle` bind from `/u01/oracle`, 4 GB swap, SELinux permissive, THP `[never]`, oracle in dba/oper/backupdba/dgdba/kmdba/racdba | ✅ |
 | 2026-11-29 | uvicorn on VM3 :8001, Swagger at `http://192.168.70.131:8001/api/docs` | ✅ after fixes 15 (venv PATH, `SSH_PASSWORD`) |
 | 2026-11-29 | `POST /deploy/install` (`site.yml`) attempt 1 | ❌ at "Start listener" (fix 14), prep/install steps were no-ops |
+| 2026-11-29 | `POST /deploy/install` attempt 2 (after fix 14) | ⚠️ double-click → two runs (fix 16); one `dbca` died (DBT-50000, fix 17), the other carried on: listener up, `dbca` 46% at 11:3x |
 | next | `site.yml` (listener + dbca primary on vm3) → `standby.yml` → `dataguard.yml` → `validate.yml` | not yet run |
 
 ## Still open
