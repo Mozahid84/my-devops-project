@@ -109,3 +109,24 @@ This design is meant to teach:
 - redo transport and apply processes
 - broker-based failover behavior
 - how to build, test, and rewind a complex HA stack
+
+---
+
+## Implementation decisions (2026-11-29)
+
+The design is implemented in `python-fastapi-oracle-dg/`. Full walkthrough,
+code, and live-run log:
+[`oracle-fastapi-build-from-scratch.md`](oracle-fastapi-build-from-scratch.md).
+
+| Decision | Choice | Notes |
+|---|---|---|
+| Hosts | `devops_VM3` primary (192.168.70.131), `devops_VM4` standby (192.168.70.132), CentOS 8.5 | EOL CentOS 8 repos repointed to `vault.centos.org` by `prep.yml` |
+| Controller | VM3 itself (local connection), VM4 over SSH | Code pushed to GitLab/GitHub, cloned and run on VM3 |
+| Resources | Minimum for learning: 2 vCPU, **4 GB RAM**, +2 GB swapfile, dedicated **40 GB `/u01`** disk per VM | `dbca -totalMemory 1536`, 10 GB FRA |
+| Software | Oracle 19.3 EE **RPM** + `oracle-database-preinstall-19c` | `/opt/oracle` bind-mounted from `/u01/oracle` (RPM isn't relocatable) |
+| Storage | Filesystem, OMF | No ASM |
+| Standby creation | RMAN `DUPLICATE ... FOR STANDBY FROM ACTIVE DATABASE` | Password file relayed vm3 → controller → vm4 |
+| Transport / protection | Broker-managed, `MaxPerformance` / `ASYNC` | No manual `log_archive_dest_2` (ORA-16698 with the 19c broker) |
+
+Build-sequence status: steps 1–2 (prepare hosts, install software) are
+**live-tested**. Steps 3–9 are written and syntax-checked but not yet run.

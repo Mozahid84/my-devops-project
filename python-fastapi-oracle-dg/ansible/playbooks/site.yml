@@ -31,7 +31,6 @@
         tasks_from: "{{ item }}"
       loop:
         - prep.yml
-        - stage_software.yml
         - install_software.yml
         - listener.yml
         - primary_db.yml

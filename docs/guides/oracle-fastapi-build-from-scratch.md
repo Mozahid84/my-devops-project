@@ -1,126 +1,171 @@
 # Building the Oracle 19c Data Guard FastAPI + Ansible Service From Scratch
 
-> A from-zero build plan for a new service, `python-fastapi-oracle-dg/`, that
-> mirrors the shape of the working MSSQL service
+> A from-zero build of `python-fastapi-oracle-dg/`, a service that mirrors the
+> shape of the working MSSQL service
 > ([`mssql-fastapi-build-from-scratch.md`](mssql-fastapi-build-from-scratch.md)):
 > FastAPI driving its own embedded Ansible tree, this time installing Oracle
-> 19c on two fresh VMs, creating a primary database, duplicating it to a
-> physical standby, and wiring the pair into a Data Guard configuration
-> managed by the broker (`dgmgrl`). It follows the phases laid out in
+> 19c on two VMs, creating a primary database, duplicating it to a physical
+> standby, and wiring the pair into a Data Guard configuration managed by the
+> broker (`dgmgrl`). It follows the phases laid out in
 > [`oracle-19c-dataguard-design.md`](oracle-19c-dataguard-design.md).
 >
-> **This is a plan to review, not a record of a working build.** Unlike the
-> MSSQL guide — which documents code that's live and already fixed several
-> real bugs from testing — nothing here has been run against `devops_VM3` /
-> `devops_VM4` yet. Package names, exact silent-install response-file keys,
-> and timing numbers are correct to the best of standard Oracle 19c practice,
-> but treat the first real run as the actual test — expect to hit at least a
-> couple of environment-specific snags (kernel parameters, swap size, a
-> missing RPM) the same way the MSSQL build did, and to feed fixes back into
-> this doc once you have them.
+> **Status (2026-11-29):** the code below is real. It lives in
+> `python-fastapi-oracle-dg/` and every listing in Parts 3–5 is that code.
+> **Prep and software install are live-tested**: `prep.yml` (OS prep plus
+> the Oracle RPM install) ran clean on `devops_VM3` and `devops_VM4`, and a
+> rerun reported `changed=0`. Primary DB creation (`site.yml`), standby
+> duplication (`standby.yml`) and the broker (`dataguard.yml`) are written
+> and syntax-checked but **not yet run**. Several bugs in the original plan
+> were fixed before the first run (see
+> [Changes from the original plan](#changes-from-the-original-plan)), but
+> treat the first run of those phases as the real test, as the MSSQL build was.
 
 ## What you're building
 
 ```
-curl -> FastAPI (uvicorn) -> AnsibleRunner (subprocess) -> ansible-playbook -> vm3 + vm4
+curl -> FastAPI (uvicorn on VM3) -> AnsibleRunner (subprocess) -> ansible-playbook -> vm3 (local) + vm4 (SSH)
 ```
 
-One FastAPI process, running on the **existing** `devops_VM1` — reusing it
-as the Ansible controller for this build too, rather than standing up a
-second controller on VM3. Passwordless SSH from VM1 to both VM3 and VM4 is
-already in place, so there's no controller-side SSH work to do here at all
-(contrast with the MSSQL build, where VM1 also had to be authorized against
-*itself* since it doubles as a deployment target — VM3/VM4 don't have that
-wrinkle, because VM1 is controller-only here and is never itself a target
-of the `oracle_dg` role). `python-fastapi-oracle-dg/` lives alongside
-`python-fastapi-mssql/` in the same repo, on the same VM1 — a new,
-independent project directory that does not touch `python-fastapi-mssql/`
-or `ansible-mssql-deploy/` in any way, and can be built and run entirely
-separately from them. It listens on port `8001` specifically so it can run
-side by side with the MSSQL service's `8000` on the same host.
+One FastAPI process on **`devops_VM3` itself**. The code is pushed from the
+workstation to GitLab (mirrored to GitHub), cloned onto VM3, and run from
+there. VM3 is therefore both the Ansible controller and the Data Guard
+primary: the inventory gives `vm3` `ansible_connection=local`, and only
+`vm4` is reached over SSH. That's the same "controller doubles as a target"
+shape as VM1 in the MSSQL build. The original plan reused VM1 as a
+controller-only box. That was dropped so the Oracle lab only needs the two
+Oracle VMs powered on.
+
+`python-fastapi-oracle-dg/` sits alongside `python-fastapi-mssql/` in the
+same repo. It's a new, independent project that doesn't touch
+`python-fastapi-mssql/` or `ansible-mssql-deploy/`. It listens on port `8001`,
+so it can run beside the MSSQL service's `8000` if you ever run both on the
+same host.
 
 ## Prerequisites & lab topology
 
-| VM | Role | Hostname | IP |
-|---|---|---|---|
-| SQL/Ansible VM 1 | Ansible controller (reused) | `devops_VM1` | `192.168.70.129` |
-| Oracle VM 3 | Primary | `devops_VM3` | `192.168.70.131` |
-| Oracle VM 4 | Standby | `devops_VM4` | `192.168.70.132` |
+| VM | Role | Hostname | IP | Sizing (minimum-resource lab) |
+|---|---|---|---|---|
+| Oracle VM 3 | Ansible/FastAPI controller **and** DG primary | `devops_VM3` | `192.168.70.131` | 2 vCPU, 4 GB RAM, 20 GB OS disk + **40 GB `/u01` disk** |
+| Oracle VM 4 | DG physical standby | `devops_VM4` | `192.168.70.132` | 2 vCPU, 4 GB RAM, 20 GB OS disk + **40 GB `/u01` disk** |
 
-- VM1 needs nothing new installed for this build beyond what
-  `python-fastapi-mssql/` already required (Python 3.9+, `pip`) — the
-  `oracle_dg` role never targets VM1, so it never needs an Oracle Home,
-  kernel-parameter changes, or `firewalld` rules of its own. It's purely
-  the box `ansible-playbook` runs from.
-- VM3/VM4: already up, `devops` user configured with SSH key auth and
-  passwordless sudo from VM1 (per your setup) — Part 1 below just verifies
-  this rather than creating it from scratch.
-- Assume the same OS family as VM3/VM4 that VM1/VM2 already use
-  (RHEL-compatible 8.x) unless you tell the role otherwise — the prep tasks
-  below use `yum`/`dnf` and `firewalld`/`systemd` accordingly. If VM3/VM4
-  are actually a different major version, the package list in `prep.yml`
-  and the `ansible_distribution_major_version` assertion in `site.yml` are
-  the two places to adjust first.
-- **Minimum sizing for Oracle 19c** (both VMs): 8 GB RAM (16 GB more
-  comfortable — `dbca` will warn below ~8 GB), 2+ vCPU, at least 40 GB free
-  under `/u01` for software + database files, swap >= RAM up to 16 GB per
-  Oracle's installation guide. Check before starting:
+- **OS:** CentOS Linux 8.5.2111. It's end-of-life: `mirrorlist.centos.org`
+  no longer resolves, so every `dnf` call fails with *"Cannot prepare
+  internal mirrorlist"* until the repos point at `vault.centos.org`.
+  `prep.yml` does that automatically. To bootstrap the controller by hand
+  before Ansible exists (Part 6), run:
   ```bash
-  free -h
-  df -h /
+  sudo sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
+              -e 's|^#\?baseurl=http://mirror.centos.org|baseurl=https://vault.centos.org|' \
+              /etc/yum.repos.d/CentOS-Linux-*.repo
+  sudo dnf clean all && sudo dnf makecache
   ```
-- **Oracle installation media — cannot be automated end to end.** Unlike the
-  MSSQL build (`get_url` pulls a public GitHub release), the Oracle 19c
-  database software zip (`LINUX.X64_193000_db_home.zip`) requires an
-  authenticated Oracle account to download and Oracle's license terms don't
-  allow scripting that download. You'll need to:
-  1. Download `LINUX.X64_193000_db_home.zip` yourself from Oracle (My Oracle
-     Support / Oracle Software Delivery Cloud), and
-  2. Place it at `python-fastapi-oracle-dg/software/LINUX.X64_193000_db_home.zip`
-     on the controller (VM1, next to where you'll run `uvicorn` from) before
-     running the install playbook.
-  The Ansible role stages it from there onto both VM3 and VM4
-  (`stage_software.yml`, Part 3) — the same controller-relay pattern the
-  MSSQL build already uses for backup stripes and AG certificates, just
-  relaying the install media outbound to both hosts instead of a backup
-  inbound from one.
+- **Users:** `devops` with passwordless sudo on both VMs. VM3's own key
+  (`~devops/.ssh/id_rsa`) must be authorized on VM4 (Part 1).
+- **Sizing: deliberately minimal, for learning.** Oracle's guide asks for
+  8 GB+ RAM. This lab runs on **4 GB per VM** with `db_total_memory_mb: 1536`
+  (SGA+PGA) for `dbca`. `prep.yml` adds a 2 GB swapfile on `/u01`, giving
+  4 GB swap in total, about equal to RAM, which is the preinstall
+  check's expectation. The OS disk has only about 13 GB free, which isn't
+  enough: the RPM unpacks about 7 GB, the staged RPM is 2.7 GB, and the
+  database plus FRA need more. So each VM gets a dedicated 40 GB disk at `/u01`.
+  - *How the VMs were resized (2026-11-29):* the VMware GUI threw errors on
+    resizing because both VMs ran from a snapshot child disk
+    (`devops_VM3-000001.vmdk`) with `snapshot.needConsolidate = "TRUE"` in
+    the `.vmsd` and an empty snapshot list. A half-finished snapshot delete
+    leaves a disk that VMware refuses to expand. Instead of expanding it,
+    a **new** disk was added with the VMs powered off:
+    ```powershell
+    # per VM (backup the .vmx first)
+    & "C:\Program Files (x86)\VMware\VMware Workstation\vmware-vdiskmanager.exe" `
+        -c -s 40GB -a lsilogic -t 1 "D:\VMware VMs\devops_VM3\devops_VM3-u01.vmdk"
+    # then in devops_VM3.vmx:
+    #   memsize = "4096"
+    #   nvme0:1.fileName = "devops_VM3-u01.vmdk"
+    #   nvme0:1.present = "TRUE"
+    ```
+    In the guest, the disk was formatted and mounted by label:
+    `parted -s /dev/nvme0n2 mklabel gpt mkpart u01 xfs 1MiB 100%`,
+    `mkfs.xfs -L u01 /dev/nvme0n2p1`, and
+    `LABEL=u01 /u01 xfs defaults 0 0` in `/etc/fstab`. (`prep.yml` asserts `/u01`
+    is mounted but doesn't partition disks.) Consolidating the pending
+    snapshot in the GUI (*VM → Snapshot → Snapshot Manager*, or consolidate)
+    is still worth doing at some point, but this build doesn't need it.
+- **Oracle installation media: the RPM, not the zip.** The build uses
+  `oracle-database-ee-19c-1.0-1.x86_64.rpm` (2.7 GB, from Oracle Software
+  Delivery Cloud / oracle.com; it needs an Oracle account, so the download
+  can't be scripted). The original plan used `LINUX.X64_193000_db_home.zip`
+  with `runInstaller`. The RPM was chosen because it was already downloaded,
+  and because it removes the response file, `orainstRoot.sh` and `root.sh`.
+  Consequences:
+  1. The RPM requires `oracle-database-preinstall-19c`, which `prep.yml`
+     installs straight from `yum.oracle.com`. It creates the `oracle` user,
+     the `oinstall/dba/oper/backupdba/dgdba/kmdba/racdba` groups, sysctl
+     settings and limits.
+  2. The RPM is **not relocatable**. It always installs to
+     `ORACLE_BASE=/opt/oracle`, `ORACLE_HOME=/opt/oracle/product/19c/dbhome_1`
+     and inventory `/opt/oracle/oraInventory`. `prep.yml` bind-mounts
+     `/u01/oracle` onto `/opt/oracle` first, so the software and datafiles
+     physically live on the 40 GB disk.
+  3. Staging: put the RPM either directly at `/u01/stage/` on each VM (what
+     was done here: uploaded from the workstation over SFTP in about a minute)
+     or in `python-fastapi-oracle-dg/software/` on the controller.
+     `install_software.yml` uses a host-staged copy if one exists, and
+     otherwise relays it from the controller.
+  4. Base 19.3 predates EL8, so `CV_ASSUME_DISTID=OL7` is set for `dbca` and
+     in the `oracle` user's profile.
 
----
 ## Part 1 — Verify SSH access
 
-Keys and sudo are already set up, and passwordless SSH from VM1 to both
-VM3 and VM4 already exists per your setup — this step is purely a
-verification, run **from VM1**, that it actually works before Ansible
-relies on it:
+On **VM3**, as `devops`, create a key and authorize it on VM4. Do this once.
+VM3 talks to itself through `ansible_connection=local`, so it doesn't need
+its own key:
 
 ```bash
-ssh -i ~/.ssh/id_rsa devops@192.168.70.131 'hostname && sudo -n true && echo SUDO_OK'   # vm3
-ssh -i ~/.ssh/id_rsa devops@192.168.70.132 'hostname && sudo -n true && echo SUDO_OK'   # vm4
+[ -f ~/.ssh/id_rsa ] || ssh-keygen -q -t rsa -b 4096 -N '' -f ~/.ssh/id_rsa
+ssh-copy-id devops@192.168.70.132           # password once
+ssh -o BatchMode=yes devops@192.168.70.132 'hostname && sudo -n true && echo SUDO_OK'
 ```
 
-Both should print their hostname and `SUDO_OK`. Unlike the MSSQL build's
-Part 1, there's no "authorize the controller against itself" step here —
-VM1 is controller-only for this build and is never a member of the
-`oracle_servers` inventory group, so it's never an SSH target of its own
-playbook runs.
+This should print `devops_VM4` and `SUDO_OK`. After Part 6, `ansible all -m
+ping -o` should return `pong` for both `vm3` and `vm4`.
 
 ## Part 2 — Project skeleton
 
-On VM1, alongside the existing `python-fastapi-mssql/` directory:
+The project is already in the repo. On VM3:
 
 ```bash
-mkdir -p python-fastapi-oracle-dg/{app/routes,ansible/inventory,ansible/playbooks,ansible/roles/oracle_dg/{tasks,defaults,handlers,templates},tests,logs,software,backups}
-cd python-fastapi-oracle-dg
+mkdir -p ~/devops && cd ~/devops
+git clone https://github.com/Mozahid84/my-devops-project.git   # GitHub mirror is public; GitLab needs credentials
+cd my-devops-project/python-fastapi-oracle-dg
+mkdir -p logs software backups/oracle_dg_relay   # gitignored, so a fresh clone doesn't have them
 ```
 
-`software/` is new relative to the MSSQL skeleton — it's where you drop the
-Oracle install zip from the prerequisites above. `templates/` is also new:
-the MSSQL role never needed Jinja2 templates because `sqlcmd -Q "..."`
-inlines everything; Oracle's silent installers and `dbca`/`netca` want real
-response files on disk, so this role renders `listener.ora`, `tnsnames.ora`,
-`db_install.rsp`, and `dbca.rsp` from templates.
+Layout:
+
+```
+python-fastapi-oracle-dg/
+├── ansible.cfg                 # inventory, roles_path, collections_path, log_path
+├── .env.example                # copy to .env
+├── requirements.txt
+├── ansible/
+│   ├── requirements.yml        # ansible.posix (<2.0 for ansible-core 2.13)
+│   ├── inventory/hosts.ini
+│   ├── playbooks/{prep,site,standby,dataguard,validate}.yml
+│   └── roles/oracle_dg/{defaults,handlers,tasks,templates}
+├── app/                        # FastAPI (config, deployer, ansible_runner, routes/)
+├── tests/test_api.py
+├── software/                   # optional controller-side RPM (gitignored)
+├── backups/oracle_dg_relay/    # password-file relay vm3 -> controller -> vm4
+└── logs/                       # ansible.log, app.log
+```
+
+`templates/` holds the Jinja2 files. The MSSQL role never needed templates
+because `sqlcmd -Q "..."` inlines everything. Oracle wants real
+`listener.ora`, `tnsnames.ora` and init files on disk. With the RPM there's
+no `db_install.rsp`.
 
 ---
+
 ## Part 3 — The Ansible role: `ansible/roles/oracle_dg/`
 
 ### `defaults/main.yml`
@@ -128,20 +173,37 @@ response files on disk, so this role renders `listener.ora`, `tnsnames.ora`,
 ```yaml
 ---
 # Default variables for embedded Oracle Data Guard role
+#
+# Install method: Oracle's 19c RPM (oracle-database-ee-19c-1.0-1.x86_64.rpm),
+# NOT the LINUX.X64_193000_db_home.zip + runInstaller path. The RPM is not
+# relocatable -- it always installs under /opt/oracle -- so prep.yml bind-mounts
+# /u01/oracle (the dedicated 40 GB data disk) onto /opt/oracle first, keeping
+# software + datafiles off the small root filesystem.
 
 oracle_version: "19.3.0.0.0"
-oracle_zip_name: "LINUX.X64_193000_db_home.zip"
-local_software_dir: "./software"
+oracle_rpm_name: "oracle-database-ee-19c-1.0-1.x86_64.rpm"
+oracle_rpm_package: "oracle-database-ee-19c"
+oracle_preinstall_rpm_url: "https://yum.oracle.com/repo/OracleLinux/OL8/appstream/x86_64/getPackage/oracle-database-preinstall-19c-1.0-2.el8.x86_64.rpm"
+local_software_dir: "./software"          # controller-side; deployer passes an absolute path
 oracle_stage_dir: "/u01/stage"
+
+u01_mount: "/u01"
+oracle_bind_source: "/u01/oracle"          # physical location of everything under /opt/oracle
+oracle_swapfile: "/u01/swapfile"           # extra swap so total swap >= RAM (Oracle prereq)
+oracle_swapfile_mb: 2048
 
 oracle_user: "oracle"
 oracle_group: "oinstall"
-oracle_extra_groups:
+oracle_extra_groups:                       # all created by oracle-database-preinstall-19c
   - dba
   - oper
-oracle_base: "/u01/app/oracle"
-oracle_home: "/u01/app/oracle/product/19.0.0/dbhome_1"
-oracle_inventory_dir: "/u01/app/oraInventory"
+  - backupdba
+  - dgdba
+  - kmdba
+  - racdba
+oracle_base: "/opt/oracle"                 # fixed by the RPM
+oracle_home: "/opt/oracle/product/19c/dbhome_1"   # fixed by the RPM
+oracle_inventory_dir: "/opt/oracle/oraInventory"  # fixed by the RPM
 
 db_name: "orcl"
 primary_db_unique_name: "orcl_p"
@@ -154,46 +216,24 @@ listener_port: 1521
 oracle_pwd: "OracleStr0ng!Passw0rd"          # SYS/SYSTEM password, also DG broker password
 character_set: "AL32UTF8"
 db_storage_type: "FS"                          # filesystem storage, not ASM -- simplest for a 2-node lab
-db_data_dir: "/u01/app/oracle/oradata"
-db_fra_dir: "/u01/app/oracle/fast_recovery_area"
-db_fra_size_mb: 20480
+db_data_dir: "/opt/oracle/oradata"
+db_fra_dir: "/opt/oracle/fast_recovery_area"
+db_fra_size_mb: 10240                           # 40 GB disk: ~7 GB software + ~4 GB DB + FRA
 redo_log_size_mb: 200
+db_total_memory_mb: 1536                        # SGA+PGA; minimum-resource lab on 4 GB VMs
 standby_redo_log_count: 4                       # primary's own log count + 1, standard DG sizing rule
 
 dg_config_name: "orcl_dg"
 dg_protection_mode: "MaxPerformance"            # async, no dedicated network -- see design doc
 local_cert_relay_dir: "./backups/oracle_dg_relay"   # password file + tnsnames relay, same pattern as MSSQL AG certs
 
+# Extra packages on top of what oracle-database-preinstall-19c pulls in.
 oracle_required_packages:
-  - binutils
-  - compat-openssl10
-  - elfutils-libelf
-  - elfutils-libelf-devel
-  - fontconfig
-  - glibc
-  - glibc-devel
-  - ksh
-  - libaio
-  - libaio-devel
-  - libX11
-  - libXau
-  - libXi
-  - libXtst
-  - libXrender
-  - libgcc
-  - libnsl
-  - libstdc++
-  - libstdc++-devel
-  - libxcb
-  - make
-  - net-tools
-  - nfs-utils
-  - policycoreutils
-  - policycoreutils-python-utils
-  - smartmontools
-  - sysstat
   - unzip
   - zip
+  - net-tools
+  - sysstat
+  - policycoreutils-python-utils
 ```
 
 `db_storage_type: FS` keeps this lab on plain filesystem storage rather than
@@ -207,55 +247,131 @@ blips, appropriate for a lab with a single network path between VM3 and VM4.
 
 ```yaml
 ---
-# OS-level prep: groups, user, directories, kernel params, packages
-# Runs on both vm3 and vm4 -- both need a full Oracle Home, standby included.
+# OS-level prep for the RPM-based Oracle 19c install. Runs on both vm3 and vm4.
+#
+# oracle-database-preinstall-19c does the heavy lifting the zip-based design
+# did by hand (oracle user, oinstall/dba/oper/backupdba/dgdba/kmdba/racdba
+# groups, sysctl kernel params, /etc/security/limits.d) -- so this file only
+# adds what the preinstall RPM doesn't: storage layout, swap, name resolution,
+# THP, firewall and SELinux.
 
-- name: Install required OS packages
-  yum:
+# CentOS 8 is EOL: mirrorlist.centos.org no longer resolves, so every dnf
+# call fails with "Cannot prepare internal mirrorlist". Point the stock repos
+# at vault.centos.org (8.5.2111 is the final release there).
+- name: Repoint EOL CentOS 8 repos at vault.centos.org
+  shell: |
+    set -e
+    changed=0
+    for f in /etc/yum.repos.d/CentOS-Linux-*.repo; do
+      if grep -q '^mirrorlist=' "$f"; then
+        sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
+               -e 's|^#\?baseurl=http://mirror.centos.org|baseurl=https://vault.centos.org|' "$f"
+        changed=1
+      fi
+    done
+    [ "$changed" = 1 ] && dnf -q clean all && echo CHANGED || true
+  register: centos_vault
+  changed_when: "'CHANGED' in centos_vault.stdout"
+  when: ansible_distribution == 'CentOS' and ansible_distribution_major_version == '8'
+  tags: [prep, packages]
+
+- name: Assert the dedicated /u01 data disk is mounted
+  command: findmnt -n {{ u01_mount }}
+  changed_when: false
+  register: u01_mounted
+  failed_when: u01_mounted.rc != 0
+  tags: [prep, storage]
+
+# No mode/owner here: once bind-mounted, /u01/oracle and /opt/oracle are the
+# same inode, and the oracle-ownership task further down would fight a mode
+# set here on every rerun (both showed "changed" on a second run).
+- name: Create the physical Oracle directory on /u01 and the /opt/oracle mount point
+  file:
+    path: "{{ item }}"
+    state: directory
+  loop:
+    - "{{ oracle_bind_source }}"
+    - "{{ oracle_base }}"
+  tags: [prep, storage]
+
+# The Oracle RPM is not relocatable (always /opt/oracle) and the root FS on
+# these VMs is only ~18 GB, so put /opt/oracle physically on the 40 GB /u01
+# disk via a bind mount. x-systemd.requires-mounts-for orders it after /u01.
+- name: Bind-mount /u01/oracle onto /opt/oracle (persistent)
+  mount:
+    src: "{{ oracle_bind_source }}"
+    path: "{{ oracle_base }}"
+    fstype: none
+    opts: "bind,x-systemd.requires-mounts-for={{ u01_mount }}"
+    state: mounted
+  tags: [prep, storage]
+
+- name: Check for the extra swapfile
+  stat:
+    path: "{{ oracle_swapfile }}"
+  register: swapfile_stat
+  tags: [prep, swap]
+
+- name: Create the extra swapfile (Oracle wants swap >= RAM on small hosts)
+  shell: |
+    set -e
+    dd if=/dev/zero of={{ oracle_swapfile }} bs=1M count={{ oracle_swapfile_mb }} status=none
+    chmod 600 {{ oracle_swapfile }}
+    mkswap {{ oracle_swapfile }}
+  when: not swapfile_stat.stat.exists
+  tags: [prep, swap]
+
+- name: Register the swapfile in fstab
+  mount:
+    src: "{{ oracle_swapfile }}"
+    path: none
+    fstype: swap
+    opts: sw
+    state: present
+  tags: [prep, swap]
+
+- name: Enable the swapfile now
+  shell: swapon --show=NAME --noheadings | grep -qx '{{ oracle_swapfile }}' || swapon {{ oracle_swapfile }}
+  changed_when: false
+  tags: [prep, swap]
+
+- name: Make both Data Guard hosts resolvable by name on each other
+  lineinfile:
+    path: /etc/hosts
+    regexp: '^{{ hostvars[item].ansible_host | regex_escape }}\s'
+    line: "{{ hostvars[item].ansible_host }} {{ hostvars[item].vmware_name }}"
+  loop: "{{ groups['oracle_servers'] }}"
+  tags: [prep, network]
+
+- name: Install the Oracle 19c preinstall RPM (user, groups, sysctl, limits, deps)
+  dnf:
+    name: "{{ oracle_preinstall_rpm_url }}"
+    state: present
+    disable_gpg_check: yes
+  tags: [prep, packages]
+
+- name: Install extra OS packages
+  dnf:
     name: "{{ oracle_required_packages }}"
     state: present
-  tags:
-    - prep
-    - packages
+  tags: [prep, packages]
 
-- name: Create oinstall group
-  group:
-    name: "{{ oracle_group }}"
-    state: present
-  tags:
-    - prep
-    - users
-
-- name: Create dba/oper groups
-  group:
-    name: "{{ item }}"
-    state: present
-  loop: "{{ oracle_extra_groups }}"
-  tags:
-    - prep
-    - users
-
-- name: Create oracle user
+- name: Ensure the oracle user is in every OS group the role expects
   user:
     name: "{{ oracle_user }}"
     group: "{{ oracle_group }}"
     groups: "{{ oracle_extra_groups | join(',') }}"
     append: yes
-    shell: /bin/bash
-    create_home: yes
-  tags:
-    - prep
-    - users
+  tags: [prep, users]
 
-- name: Set oracle user password-less for lab convenience (login via su - oracle only, no direct SSH)
+- name: Set the oracle user's password (lab convenience for su - oracle)
   user:
     name: "{{ oracle_user }}"
     password: "{{ oracle_pwd | password_hash('sha512') }}"
-  tags:
-    - prep
-    - users
+    update_password: on_create
+  tags: [prep, users]
 
-- name: Create Oracle base/home/inventory directories
+- name: Hand /opt/oracle (bind mount) and the stage dir to the oracle user
   file:
     path: "{{ item }}"
     state: directory
@@ -264,95 +380,38 @@ blips, appropriate for a lab with a single network path between VM3 and VM4.
     mode: '0775'
   loop:
     - "{{ oracle_base }}"
-    - "{{ oracle_home }}"
-    - "{{ oracle_inventory_dir }}"
-    - "{{ db_data_dir }}"
-    - "{{ db_fra_dir }}"
     - "{{ oracle_stage_dir }}"
-  tags:
-    - prep
-    - directories
+  tags: [prep, directories]
 
-- name: Apply kernel parameters for Oracle 19c
-  sysctl:
-    name: "{{ item.name }}"
-    value: "{{ item.value }}"
-    sysctl_set: yes
-    state: present
-    reload: yes
-  loop:
-    - { name: "fs.file-max", value: "6815744" }
-    - { name: "kernel.sem", value: "250 32000 100 128" }
-    - { name: "kernel.shmmni", value: "4096" }
-    - { name: "kernel.shmall", value: "1073741824" }
-    - { name: "kernel.shmmax", value: "4398046511104" }
-    - { name: "kernel.panic_on_oops", value: "1" }
-    - { name: "net.core.rmem_default", value: "262144" }
-    - { name: "net.core.rmem_max", value: "4194304" }
-    - { name: "net.core.wmem_default", value: "262144" }
-    - { name: "net.core.wmem_max", value: "1048576" }
-    - { name: "fs.aio-max-nr", value: "1048576" }
-    - { name: "net.ipv4.ip_local_port_range", value: "9000 65500" }
-  tags:
-    - prep
-    - kernel
+# The original design rewrote GRUB_CMDLINE_LINUX with a hardcoded value,
+# which would drop whatever root=/resume=/rd.lvm args the host already boots
+# with. grubby appends the one argument to every installed kernel instead.
+- name: Check whether transparent_hugepage=never is already on the kernel cmdline config
+  shell: grubby --info=ALL | grep -q 'transparent_hugepage=never'
+  register: thp_configured
+  failed_when: false
+  changed_when: false
+  tags: [prep, kernel]
 
-- name: Set oracle user resource limits
-  pam_limits:
-    domain: "{{ oracle_user }}"
-    limit_type: "{{ item.type }}"
-    limit_item: "{{ item.item }}"
-    value: "{{ item.value }}"
-  loop:
-    - { type: 'soft', item: 'nofile', value: '1024' }
-    - { type: 'hard', item: 'nofile', value: '65536' }
-    - { type: 'soft', item: 'nproc',  value: '16384' }
-    - { type: 'hard', item: 'nproc',  value: '16384' }
-    - { type: 'soft', item: 'stack',  value: '10240' }
-    - { type: 'hard', item: 'stack',  value: '32768' }
-  tags:
-    - prep
-    - kernel
+- name: Disable transparent huge pages at boot (grubby)
+  command: grubby --update-kernel=ALL --args=transparent_hugepage=never
+  when: thp_configured.rc != 0
+  tags: [prep, kernel]
 
-- name: Disable transparent huge pages at boot (grub2, RHEL8 pattern)
-  lineinfile:
-    path: /etc/default/grub
-    regexp: '^GRUB_CMDLINE_LINUX='
-    line: 'GRUB_CMDLINE_LINUX="crashkernel=auto rhgb quiet transparent_hugepage=never"'
-    backup: yes
-  register: grub_updated
-  tags:
-    - prep
-    - kernel
-
-- name: Regenerate grub config if changed
-  command: grub2-mkconfig -o /boot/grub2/grub.cfg
-  when: grub_updated.changed
-  tags:
-    - prep
-    - kernel
-
-- name: Warn that a reboot is needed for THP/grub changes to take effect
-  debug:
-    msg: >-
-      grub.cfg was updated to disable transparent huge pages. This host needs
-      a reboot before continuing past prep.yml for the setting to apply --
-      Oracle's installer only warns about THP, it doesn't block on it, so you
-      can continue without rebooting immediately, but reboot before going to
-      production-like load testing.
-  when: grub_updated.changed
-  tags:
-    - prep
-    - kernel
+- name: Disable transparent huge pages for the running kernel too
+  shell: |
+    for f in enabled defrag; do
+      echo never > /sys/kernel/mm/transparent_hugepage/$f
+    done
+  changed_when: false
+  tags: [prep, kernel]
 
 - name: Check firewalld status
   command: systemctl is-active firewalld
   register: firewalld_status
   failed_when: false
   changed_when: false
-  tags:
-    - prep
-    - firewall
+  tags: [prep, firewall]
 
 - name: Open Oracle listener port in firewalld
   firewalld:
@@ -361,201 +420,113 @@ blips, appropriate for a lab with a single network path between VM3 and VM4.
     immediate: yes
     state: enabled
   when: firewalld_status.stdout | trim == 'active'
-  tags:
-    - prep
-    - firewall
+  tags: [prep, firewall]
 
 - name: Set SELinux to permissive (lab simplification, matches design doc's "keep it simple" choice)
   selinux:
     policy: targeted
     state: permissive
-  tags:
-    - prep
-    - selinux
+  tags: [prep, selinux]
 ```
 
-The kernel/limits values above are Oracle's own documented 19c minimums
-(`Oracle Database Installation Guide for Linux`, preinstall chapter) — the
-same numbers the `oracle-database-preinstall-19c` RPM would set if it were
-available for this OS; since that RPM is Oracle-Linux-specific and VM3/VM4
-are assumed RHEL-compatible, `prep.yml` sets them by hand instead. SELinux
+There are no hand-written sysctl or `pam_limits` tasks any more. The
+original plan set Oracle's documented 19c kernel and limit minimums itself,
+on the assumption that the preinstall RPM wouldn't install on a non-Oracle
+Linux. In practice, the OL8 build of `oracle-database-preinstall-19c`
+installs cleanly on CentOS 8.5 straight from `yum.oracle.com`. It pulls its
+dependencies from the CentOS vault repos and writes
+`/etc/sysctl.d/99-oracle-database-preinstall-19c-sysctl.conf` and
+`/etc/security/limits.d/oracle-database-preinstall-19c.conf` itself. The
+Oracle EE RPM also declares it as a dependency, so it has to be there
+anyway. SELinux
 `permissive` (rather than `disabled`) is deliberately the lighter-touch
 choice — it logs denials without blocking, which is enough to keep a lab
 install from failing without turning SELinux off at the boot-loader level.
 
 ---
-### `tasks/stage_software.yml`
-
-```yaml
----
-# Relay the Oracle install zip from the controller to both VMs and unzip it.
-# Same controller-relay shape as the MSSQL build's backup-stripe/cert transfer,
-# just outbound to both hosts instead of pulled from one.
-
-- name: Verify the install zip exists on the controller before doing anything
-  stat:
-    path: "{{ local_software_dir }}/{{ oracle_zip_name }}"
-  delegate_to: localhost
-  become: false
-  run_once: true
-  register: local_zip_stat
-  tags:
-    - stage
-    - software
-
-- name: Fail early with a clear message if the zip wasn't staged
-  assert:
-    that:
-      - local_zip_stat.stat.exists
-    fail_msg: >-
-      {{ local_software_dir }}/{{ oracle_zip_name }} not found on the
-      controller. Download it from Oracle and place it there first --
-      see the Prerequisites section, this can't be automated.
-  run_once: true
-  tags:
-    - stage
-    - software
-
-- name: Check whether the zip is already staged on this host
-  stat:
-    path: "{{ oracle_stage_dir }}/{{ oracle_zip_name }}"
-  register: remote_zip_stat
-  tags:
-    - stage
-    - software
-
-- name: Copy install zip to this host
-  copy:
-    src: "{{ local_software_dir }}/{{ oracle_zip_name }}"
-    dest: "{{ oracle_stage_dir }}/{{ oracle_zip_name }}"
-    owner: "{{ oracle_user }}"
-    group: "{{ oracle_group }}"
-    mode: '0644'
-  when: not remote_zip_stat.stat.exists
-  tags:
-    - stage
-    - software
-
-- name: Check whether the zip has already been extracted into ORACLE_HOME
-  stat:
-    path: "{{ oracle_home }}/bin/sqlplus"
-  register: sqlplus_stat
-  tags:
-    - stage
-    - software
-
-- name: Extract install zip into ORACLE_HOME
-  unarchive:
-    src: "{{ oracle_stage_dir }}/{{ oracle_zip_name }}"
-    dest: "{{ oracle_home }}"
-    remote_src: yes
-    owner: "{{ oracle_user }}"
-    group: "{{ oracle_group }}"
-  when: not sqlplus_stat.stat.exists
-  tags:
-    - stage
-    - software
-```
-
-### `templates/db_install.rsp.j2`
-
-```ini
-oracle.install.responseFileVersion=/oracle/install/rspfmt_dbinstall_response_schema_v19.0.0
-oracle.install.option=INSTALL_DB_SWONLY
-ORACLE_HOSTNAME={{ ansible_fqdn | default(ansible_hostname) }}
-UNIX_GROUP_NAME={{ oracle_group }}
-INVENTORY_LOCATION={{ oracle_inventory_dir }}
-SELECTED_LANGUAGES=en
-ORACLE_HOME={{ oracle_home }}
-ORACLE_BASE={{ oracle_base }}
-oracle.install.db.InstallEdition=EE
-oracle.install.db.OSDBA_GROUP=dba
-oracle.install.db.OSOPER_GROUP=oper
-oracle.install.db.OSBACKUPDBA_GROUP=dba
-oracle.install.db.OSDGDBA_GROUP=dba
-oracle.install.db.OSKMDBA_GROUP=dba
-oracle.install.db.OSRACDBA_GROUP=dba
-SECURITY_UPDATES_VIA_MYORACLESUPPORT=false
-DECLINE_SECURITY_UPDATES=true
-```
-
-`INSTALL_DB_SWONLY` — software-only install, no database created here.
-`dbca` creates the primary database as its own separate step (next file),
-and the standby never goes through `dbca` at all — it's populated entirely
-by RMAN duplication in `duplicate_standby.yml`.
-
 ### `tasks/install_software.yml`
 
 ```yaml
 ---
-# Silent software-only install + root scripts. Runs on both vm3 and vm4.
+# Stage + install the Oracle 19c EE RPM. Runs on both vm3 and vm4.
+#
+# Replaces the zip design's stage_software.yml + runInstaller/orainstRoot.sh/
+# root.sh steps: the RPM's own %post scriptlets lay down ORACLE_HOME and
+# register the inventory, so there is no response file and no root script.
+#
+# Staging: if the RPM is already at {{ oracle_stage_dir }} on a host (e.g.
+# scp'd there directly), it is used as-is; otherwise it's relayed from the
+# controller's {{ local_software_dir }} -- the same controller-relay pattern
+# the MSSQL build uses for backup stripes and AG certificates.
 
-- name: Render db_install.rsp
-  template:
-    src: db_install.rsp.j2
-    dest: "{{ oracle_stage_dir }}/db_install.rsp"
-    owner: "{{ oracle_user }}"
-    group: "{{ oracle_group }}"
-    mode: '0644'
-  tags:
-    - install
-    - software
+- name: Check whether the Oracle RPM is already installed
+  command: rpm -q {{ oracle_rpm_package }}
+  register: oracle_rpm_installed
+  failed_when: false
+  changed_when: false
+  tags: [install, software]
 
-- name: Check whether software is already installed (inventory has a home registered)
+- name: Check whether the RPM is already staged on this host
   stat:
-    path: "{{ oracle_inventory_dir }}/ContentsXML/inventory.xml"
-  register: inventory_stat
-  tags:
-    - install
-    - software
+    path: "{{ oracle_stage_dir }}/{{ oracle_rpm_name }}"
+    get_checksum: false
+  register: remote_rpm_stat
+  when: oracle_rpm_installed.rc != 0
+  tags: [install, software, stage]
 
-- name: Run Oracle universal installer (silent, software-only)
-  become: yes
-  become_user: "{{ oracle_user }}"
-  shell: |
-    {{ oracle_home }}/runInstaller -silent -waitforcompletion \
-      -responseFile {{ oracle_stage_dir }}/db_install.rsp \
-      -ignorePrereqFailure
-  register: installer_result
-  failed_when: installer_result.rc not in [0, 6]   # runInstaller returns 6 when root scripts are still pending -- expected
-  when: not inventory_stat.stat.exists
-  tags:
-    - install
-    - software
+- name: Check the controller has the RPM when a host still needs it
+  stat:
+    path: "{{ local_software_dir }}/{{ oracle_rpm_name }}"
+    get_checksum: false
+  delegate_to: localhost
+  become: false
+  register: local_rpm_stat
+  when: oracle_rpm_installed.rc != 0 and not remote_rpm_stat.stat.exists
+  tags: [install, software, stage]
 
-- name: Run orainstRoot.sh
-  command: "{{ oracle_inventory_dir }}/orainstRoot.sh"
-  when: not inventory_stat.stat.exists
-  tags:
-    - install
-    - software
-    - root-scripts
+- name: Fail early with a clear message if the RPM isn't anywhere
+  assert:
+    that:
+      - local_rpm_stat.stat.exists
+    fail_msg: >-
+      {{ oracle_rpm_name }} is neither staged at {{ oracle_stage_dir }} on
+      {{ inventory_hostname }} nor present at {{ local_software_dir }} on the
+      controller. Download it from Oracle (needs an Oracle account) and put it
+      in one of those places first.
+  when: oracle_rpm_installed.rc != 0 and not remote_rpm_stat.stat.exists
+  tags: [install, software, stage]
 
-- name: Run root.sh
-  command: "{{ oracle_home }}/root.sh"
-  when: not inventory_stat.stat.exists
-  tags:
-    - install
-    - software
-    - root-scripts
+- name: Relay the RPM from the controller to this host (2.7 GB, slow)
+  copy:
+    src: "{{ local_software_dir }}/{{ oracle_rpm_name }}"
+    dest: "{{ oracle_stage_dir }}/{{ oracle_rpm_name }}"
+    mode: '0644'
+  when: oracle_rpm_installed.rc != 0 and not remote_rpm_stat.stat.exists
+  tags: [install, software, stage]
+
+- name: Install the Oracle 19c EE RPM (takes several minutes)
+  dnf:
+    name: "{{ oracle_stage_dir }}/{{ oracle_rpm_name }}"
+    state: present
+    disable_gpg_check: yes
+  when: oracle_rpm_installed.rc != 0
+  tags: [install, software]
 
 - name: Verify sqlplus is present after install
   stat:
     path: "{{ oracle_home }}/bin/sqlplus"
   register: sqlplus_check
-  tags:
-    - install
-    - verify
+  tags: [install, verify]
 
 - name: Assert install succeeded
   assert:
     that:
       - sqlplus_check.stat.exists
-    fail_msg: "{{ oracle_home }}/bin/sqlplus not found -- runInstaller did not complete successfully."
-  tags:
-    - install
-    - verify
+    fail_msg: "{{ oracle_home }}/bin/sqlplus not found -- the RPM install did not complete successfully."
+  tags: [install, verify]
 
+# CV_ASSUME_DISTID: base 19.3 predates EL8 and its prereq checks (dbca/netca)
+# can refuse an unknown distro; telling it OL7.8 is Oracle's documented workaround.
 - name: Set oracle user's shell environment (.bash_profile)
   blockinfile:
     path: "/home/{{ oracle_user }}/.bash_profile"
@@ -566,19 +537,21 @@ by RMAN duplication in `duplicate_standby.yml`.
       export ORACLE_SID={{ oracle_sid }}
       export PATH=$ORACLE_HOME/bin:$PATH
       export LD_LIBRARY_PATH=$ORACLE_HOME/lib:$LD_LIBRARY_PATH
+      export CV_ASSUME_DISTID=OL7
     owner: "{{ oracle_user }}"
     group: "{{ oracle_group }}"
-  tags:
-    - install
-    - env
+  tags: [install, env]
 ```
 
-`-ignorePrereqFailure` matches the lab-simplification stance already taken
-for SELinux/THP above — real production installs should fix prereq
-warnings, not skip them, but this build is explicitly a learning lab per the
-design doc's stated purpose. `failed_when: rc not in [0, 6]` exists because
-`runInstaller -silent` legitimately exits `6` when it finishes but still has
-root scripts pending — that isn't a failure, `root.sh` right after handles it.
+There's no `runInstaller`, response file, `orainstRoot.sh` or `root.sh`
+here. The RPM's own scriptlets lay down `ORACLE_HOME` and register the
+central inventory, so "is it installed?" is just `rpm -q
+oracle-database-ee-19c`. The staging logic uses a copy already at
+`/u01/stage/` on the host if there is one (the fast path used on
+2026-11-29: SFTP straight from the workstation, about 40–70 s per VM over
+the VMware NAT). Otherwise it relays from the controller's `software/`
+directory. Live result: the RPM install took a few minutes per host and left
+`/u01` at 12 GB used out of 40.
 
 ### `templates/listener.ora.j2`
 
@@ -595,6 +568,11 @@ SID_LIST_LISTENER =
   (SID_LIST =
     (SID_DESC =
       (GLOBAL_DBNAME = {{ db_unique_name }}_DGMGRL)
+      (SID_NAME = {{ oracle_sid }})
+      (ORACLE_HOME = {{ oracle_home }})
+    )
+    (SID_DESC =
+      (GLOBAL_DBNAME = {{ db_unique_name }})
       (SID_NAME = {{ oracle_sid }})
       (ORACLE_HOME = {{ oracle_home }})
     )
@@ -618,7 +596,7 @@ set in inventory (`orcl_p` on vm3, `orcl_s` on vm4), not the shared `db_name`.
     (ADDRESS = (PROTOCOL = TCP)(HOST = {{ hostvars['vm3'].ansible_host }})(PORT = {{ listener_port }}))
     (CONNECT_DATA =
       (SERVER = DEDICATED)
-      (SERVICE_NAME = {{ db_name }}_p)
+      (SERVICE_NAME = {{ primary_db_unique_name }})
       (UR = A)
     )
   )
@@ -628,7 +606,7 @@ set in inventory (`orcl_p` on vm3, `orcl_s` on vm4), not the shared `db_name`.
     (ADDRESS = (PROTOCOL = TCP)(HOST = {{ hostvars['vm4'].ansible_host }})(PORT = {{ listener_port }}))
     (CONNECT_DATA =
       (SERVER = DEDICATED)
-      (SERVICE_NAME = {{ db_name }}_s)
+      (SERVICE_NAME = {{ standby_db_unique_name }})
       (UR = A)
     )
   )
@@ -666,7 +644,7 @@ primary, and the broker on either side needs to reach the other for
     group: "{{ oracle_group }}"
     mode: '0644'
   vars:
-    db_unique_name: "{{ inventory_hostname == 'vm3' | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+    db_unique_name: "{{ (inventory_hostname == 'vm3') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
   notify: restart oracle listener
   tags:
     - listener
@@ -726,6 +704,10 @@ primary, and the broker on either side needs to reach the other for
 ---
 # Create the primary database with dbca (silent), then prepare it for
 # Data Guard: FORCE LOGGING, ARCHIVELOG, standby redo logs, transport params.
+#
+# Minimum-resource lab sizing: CDB + 1 PDB, {{ db_total_memory_mb }} MB total
+# SGA+PGA, OMF filesystem storage under {{ db_data_dir }} (which is physically
+# on the /u01 data disk via the /opt/oracle bind mount from prep.yml).
 
 - name: Check whether the primary database already exists
   stat:
@@ -735,6 +717,13 @@ primary, and the broker on either side needs to reach the other for
   tags:
     - primary_db
 
+# -useOMF true: datafiles/redo/controlfiles land under
+# {{ db_data_dir }}/<DB_UNIQUE_NAME>/... with Oracle-generated names, so the
+# standby's RMAN duplicate (db_create_file_dest inherited via SPFILE) creates
+# its own files under .../ORCL_S/ with no DB_FILE_NAME_CONVERT mapping needed.
+# (The original design had no -useOMF and a hard-coded .../orcl/ path for the
+# standby redo logs that dbca never creates -- WHENEVER SQLERROR CONTINUE hid it.)
+# -archiveLogMode was dropped: it isn't a dbca 19c flag; -enableArchive is.
 - name: Run dbca to create the primary database (silent)
   become: yes
   become_user: "{{ oracle_user }}"
@@ -748,18 +737,18 @@ primary, and the broker on either side needs to reach the other for
       -characterSet {{ character_set }} \
       -databaseType MULTIPURPOSE \
       -automaticMemoryManagement false \
-      -totalMemory 2048 \
+      -totalMemory {{ db_total_memory_mb }} \
       -storageType {{ db_storage_type }} \
-      -datafileDestination {{ db_data_dir }} \
+      -datafileDestination {{ db_data_dir }} -useOMF true \
       -recoveryAreaDestination {{ db_fra_dir }} -recoveryAreaSize {{ db_fra_size_mb }} \
-      -enableArchive true -archiveLogMode ARCHIVELOG \
+      -enableArchive true \
       -emConfiguration NONE \
-      -ignorePreReqs \
-      -silent
+      -ignorePreReqs
   environment:
     ORACLE_HOME: "{{ oracle_home }}"
     ORACLE_BASE: "{{ oracle_base }}"
     ORACLE_SID: "{{ oracle_sid }}"
+    CV_ASSUME_DISTID: OL7
   register: dbca_result
   when: inventory_hostname == 'vm3' and not spfile_stat.stat.exists
   tags:
@@ -782,14 +771,15 @@ primary, and the broker on either side needs to reach the other for
     - primary_db
     - dataguard-prep
 
+# OMF: no file name needed, Oracle places it under db_create_file_dest.
+# WHENEVER SQLERROR CONTINUE only so reruns (group already exists) don't fail.
 - name: Add standby redo log groups on the primary
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
     {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
     WHENEVER SQLERROR CONTINUE
-    ALTER DATABASE ADD STANDBY LOGFILE GROUP {{ item }}
-      ('{{ db_data_dir }}/{{ db_name }}/stdbyredo{{ item }}.log') SIZE {{ redo_log_size_mb }}M;
+    ALTER DATABASE ADD STANDBY LOGFILE GROUP {{ item }} SIZE {{ redo_log_size_mb }}M;
     EXIT;
     EOF
   environment:
@@ -801,25 +791,17 @@ primary, and the broker on either side needs to reach the other for
   tags:
     - primary_db
     - dataguard-prep
-```
 
-Standby redo log groups are numbered from 11 upward specifically so they
-can't collide with `dbca`'s own online redo log groups (the General_Purpose
-template creates groups 1–3) — `WHENEVER SQLERROR CONTINUE` makes the loop
-idempotent on rerun (`ORA-01537: group already exists` doesn't stop it).
-`standby_redo_log_count` defaults to 4 — Oracle's sizing rule is "one more
-group than the primary has online redo log groups," and the primary has 3
-here.
-
-```yaml
-- name: Set Data Guard transport/apply parameters on the primary
+# log_archive_dest_2 is deliberately NOT set here (the original design did):
+# in 19c the broker refuses ADD DATABASE with ORA-16698 when a
+# LOG_ARCHIVE_DEST_n SERVICE= is already set by hand. Redo transport is
+# configured by the broker in dataguard_broker.yml instead.
+- name: Set Data Guard parameters on the primary
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
     {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
     ALTER SYSTEM SET log_archive_config='DG_CONFIG=({{ primary_db_unique_name }},{{ standby_db_unique_name }})' SCOPE=BOTH;
-    ALTER SYSTEM SET log_archive_dest_2='SERVICE={{ standby_db_unique_name | upper }} ASYNC VALID_FOR=(ONLINE_LOGFILE,PRIMARY_ROLE) DB_UNIQUE_NAME={{ standby_db_unique_name }}' SCOPE=BOTH;
-    ALTER SYSTEM SET log_archive_dest_state_2=ENABLE SCOPE=BOTH;
     ALTER SYSTEM SET fal_server='{{ standby_db_unique_name | upper }}' SCOPE=BOTH;
     ALTER SYSTEM SET standby_file_management=AUTO SCOPE=BOTH;
     ALTER SYSTEM SET db_create_file_dest='{{ db_data_dir }}' SCOPE=BOTH;
@@ -846,14 +828,25 @@ here.
     - relay
 ```
 
-`log_archive_dest_2` and `fal_server` both point at the **TNS alias**
-(`ORCL_S`), not a bare hostname — that alias is what resolves through the
+Standby redo log groups are numbered from 11 upward specifically so they
+can't collide with `dbca`'s own online redo log groups (the General_Purpose
+template creates groups 1–3) — `WHENEVER SQLERROR CONTINUE` makes the loop
+idempotent on rerun (`ORA-01537: group already exists` doesn't stop it).
+`standby_redo_log_count` defaults to 4 — Oracle's sizing rule is "one more
+group than the primary has online redo log groups," and the primary has 3
+here.
+
+
+`fal_server` points at the **TNS alias** (`ORCL_S`), not a bare hostname — that alias is what resolves through the
 `tnsnames.ora` rendered by `listener.yml` earlier, the same "match the name
 the other side actually expects" lesson the MSSQL build learned the hard
 way with `vmware_name` vs. the inventory hostname. `dg_broker_start=TRUE`
 here means the broker is live on the primary as soon as this task runs —
 `dataguard_broker.yml` (below) only has to build the *configuration*, not
-turn the broker process on.
+turn the broker process on. `log_archive_dest_2` is **not** set by hand
+(the original plan did set it). In 19c the broker rejects `ADD DATABASE`
+with ORA-16698 if a `LOG_ARCHIVE_DEST_n` with `SERVICE=` already exists, so
+redo transport is left for the broker to configure.
 
 The password-file fetch is the direct parallel to the MSSQL AG's
 certificate relay: same `fetch` → controller → `copy` shape, just moving a
@@ -895,12 +888,19 @@ pfile with a real spfile as part of duplication.
 
 - name: Create adump directory
   file:
-    path: "{{ oracle_base }}/admin/{{ oracle_sid }}/adump"
+    path: "{{ item }}"
     state: directory
     owner: "{{ oracle_user }}"
     group: "{{ oracle_group }}"
     mode: '0750'
-    recurse: yes
+  loop:   # parents explicitly, so they're oracle-owned rather than root-owned
+    - "{{ oracle_base }}/admin"
+    - "{{ oracle_base }}/admin/{{ oracle_sid }}"
+    - "{{ oracle_base }}/admin/{{ oracle_sid }}/adump"
+    - "{{ oracle_base }}/admin/{{ standby_db_unique_name }}"
+    - "{{ oracle_base }}/admin/{{ standby_db_unique_name }}/adump"
+    - "{{ db_data_dir }}"
+    - "{{ db_fra_dir }}"
   when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
   tags:
     - standby_prep
@@ -961,7 +961,7 @@ pfile with a real spfile as part of duplication.
   become_user: "{{ oracle_user }}"
   shell: |
     {{ oracle_home }}/bin/sqlplus -s sys/'{{ oracle_pwd }}'@{{ standby_db_unique_name | upper }} as sysdba <<'EOF'
-    SELECT status FROM v\$instance;
+    SELECT status FROM v$instance;
     EXIT;
     EOF
   environment:
@@ -995,8 +995,8 @@ sqlplus check failing cleanly first.
   become_user: "{{ oracle_user }}"
   shell: |
     {{ oracle_home }}/bin/sqlplus -s sys/'{{ oracle_pwd }}'@{{ standby_db_unique_name | upper }} as sysdba <<'EOF'
-    SET HEAT OFF
-    SELECT database_role FROM v\$database;
+    SET HEADING OFF
+    SELECT database_role FROM v$database;
     EXIT;
     EOF
   environment:
@@ -1018,9 +1018,9 @@ sqlplus check failing cleanly first.
     SPFILE
       SET db_unique_name='{{ standby_db_unique_name }}'
       SET fal_server='{{ primary_db_unique_name | upper }}'
-      SET log_archive_dest_2='SERVICE={{ primary_db_unique_name | upper }} ASYNC VALID_FOR=(ONLINE_LOGFILE,PRIMARY_ROLE) DB_UNIQUE_NAME={{ primary_db_unique_name }}'
       SET standby_file_management='AUTO'
       SET dg_broker_start='TRUE'
+      SET audit_file_dest='{{ oracle_base }}/admin/{{ standby_db_unique_name }}/adump'
       SET control_files='{{ db_data_dir }}/{{ db_name }}/control01.ctl'
     NOFILENAMECHECK;
     EXIT;
@@ -1028,7 +1028,8 @@ sqlplus check failing cleanly first.
   environment:
     ORACLE_HOME: "{{ oracle_home }}"
   register: duplicate_result
-  when: inventory_hostname == 'vm4' and "'PHYSICAL STANDBY' not in standby_role_check.stdout"
+  # (was a quoted string -> always truthy -> duplicate re-ran on every rerun)
+  when: inventory_hostname == 'vm4' and 'PHYSICAL STANDBY' not in standby_role_check.stdout
   changed_when: true
   tags:
     - duplicate
@@ -1044,7 +1045,7 @@ sqlplus check failing cleanly first.
   environment:
     ORACLE_HOME: "{{ oracle_home }}"
     ORACLE_SID: "{{ oracle_sid }}"
-  when: inventory_hostname == 'vm4'
+  when: inventory_hostname == 'vm4' and duplicate_result is changed   # broker manages apply on reruns
   changed_when: true
   tags:
     - duplicate
@@ -1157,7 +1158,7 @@ default.
   shell: |
     {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
     SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
-    SELECT database_role || ',' || open_mode || ',' || protection_mode FROM v\$database;
+    SELECT database_role || ',' || open_mode || ',' || protection_mode FROM v$database;
     EXIT;
     EOF
   environment:
@@ -1180,7 +1181,7 @@ default.
   shell: |
     {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
     SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
-    SELECT name || '=' || value || unit FROM v\$dataguard_stats WHERE name IN ('apply lag','transport lag');
+    SELECT name || '=' || value || unit FROM v$dataguard_stats WHERE name IN ('apply lag','transport lag');
     EXIT;
     EOF
   environment:
@@ -1244,11 +1245,6 @@ comes back unhealthy.
   tags:
     - always
 
-- name: Include software staging tasks
-  include_tasks: stage_software.yml
-  tags:
-    - always
-
 - name: Include software install tasks
   include_tasks: install_software.yml
   tags:
@@ -1301,14 +1297,15 @@ these `include_tasks` correctly — run whole playbooks (optionally
 ### `ansible/inventory/hosts.ini`
 
 ```ini
+# Controller = VM3 itself (code is cloned onto devops_VM3 and run from there),
+# so vm3 uses a local connection and only vm4 goes over SSH.
 [oracle_servers]
-vm3 ansible_host=192.168.70.131 vmware_name=devops_VM3 oracle_role=primary
-vm4 ansible_host=192.168.70.132 vmware_name=devops_VM4 oracle_role=standby
+vm3 ansible_host=192.168.70.131 vmware_name=devops_VM3 oracle_role=primary ansible_connection=local ansible_python_interpreter=/usr/libexec/platform-python
+vm4 ansible_host=192.168.70.132 vmware_name=devops_VM4 oracle_role=standby ansible_connection=ssh
 
 [oracle_servers:vars]
 ansible_user=devops
 ansible_ssh_private_key_file=/home/devops/.ssh/id_rsa
-ansible_connection=ssh
 ansible_port=22
 ```
 
@@ -1318,6 +1315,59 @@ even though this role doesn't currently need it for anything Oracle-side
 for consistency in case a future failover/switchover guide wants it, the
 same way the MSSQL `alwayson.yml` needed `vmware_name` for `REPLICA ON`
 where the AG build's earlier playbooks didn't.
+
+### `ansible/requirements.yml`
+
+`mount`, `firewalld` and `selinux` live in `ansible.posix`, not in
+ansible-core. Version 2.x of the collection requires ansible-core 2.15 or
+newer, and `requirements.txt` pins 2.13 (the newest that runs on EL8's
+Python 3.9), so the version is capped. It's installed into
+`./ansible/collections`, which `ansible.cfg` puts on `collections_path`.
+
+```yaml
+---
+collections:
+  # 2.x requires ansible-core >= 2.15; requirements.txt pins ansible-core 2.13 (python 3.9 on EL8)
+  - name: ansible.posix
+    version: ">=1.5.0,<2.0.0"
+```
+
+### `ansible/playbooks/prep.yml`
+
+Added during the live build so the prep phase can run on its own
+(`POST /api/v1/deploy/prep`), without relying on `--tags` filtering.
+CLAUDE.md notes that tag filtering through `include_role`/`include_tasks`
+isn't reliable on this Ansible version. `site.yml` repeats both steps
+idempotently, so running `prep` first is optional.
+
+```yaml
+---
+# Host prep + Oracle software install only (no listener, no database).
+# Safe to rerun; site.yml repeats these steps idempotently before creating
+# the primary database.
+- name: Prepare Oracle 19c hosts and install the RPM
+  hosts: oracle_servers
+  become: yes
+  gather_facts: yes
+
+  pre_tasks:
+    - name: Validate system requirements
+      assert:
+        that:
+          - ansible_os_family == "RedHat"
+          - ansible_distribution_major_version == "8"
+          - ansible_memtotal_mb >= 3500
+        fail_msg: "Needs a RHEL-compatible 8.x host with ~4 GB RAM (found {{ ansible_memtotal_mb }} MB)"
+
+  tasks:
+    - name: Run host prep and software install
+      include_role:
+        name: oracle_dg
+        tasks_from: "{{ item }}"
+      loop:
+        - prep.yml
+        - install_software.yml
+```
 
 ### `ansible/playbooks/site.yml`
 
@@ -1355,7 +1405,6 @@ where the AG build's earlier playbooks didn't.
         tasks_from: "{{ item }}"
       loop:
         - prep.yml
-        - stage_software.yml
         - install_software.yml
         - listener.yml
         - primary_db.yml
@@ -1378,7 +1427,7 @@ where the AG build's earlier playbooks didn't.
         - always
 ```
 
-Runs on **both** hosts — `prep.yml`/`stage_software.yml`/`install_software.yml`/
+Runs on **both** hosts — `prep.yml`/`install_software.yml`/
 `listener.yml` all apply to both vm3 and vm4 (the standby needs a full
 Oracle Home too), and `primary_db.yml` internally no-ops everywhere except
 `inventory_hostname == 'vm3'`. By the end of `site.yml`: both hosts have
@@ -1477,8 +1526,18 @@ will want a pre/postcheck playbook exactly like this one, the same role
 
 ```ini
 [defaults]
+# Run ansible-playbook / uvicorn from python-fastapi-oracle-dg/ so these
+# relative paths resolve (same rule as python-fastapi-mssql/ansible.cfg).
+inventory = ./ansible/inventory/hosts.ini
+roles_path = ./ansible/roles
+collections_path = ./ansible/collections:~/.ansible/collections
 log_path = ./logs/ansible.log
 host_key_checking = False
+interpreter_python = auto_silent
+timeout = 30
+
+[ssh_connection]
+pipelining = True
 ```
 
 Identical to the MSSQL service's `ansible.cfg` — same reason: persists every
@@ -1515,9 +1574,6 @@ controller).
 
 ```python
 """App package initialization"""
-```
-```python
-"""Routes package initialization"""
 ```
 
 ### `app/config.py`
@@ -1587,7 +1643,7 @@ class Settings(BaseSettings):
 settings = Settings()
 ```
 
-`API_TIMEOUT` doubles the MSSQL default — silent `runInstaller` plus `dbca`
+`API_TIMEOUT` doubles the MSSQL default — the RPM install plus `dbca`
 plus an active-database RMAN duplication over the network genuinely takes
 longer than the MSSQL build's AdventureWorks restore + AG join, and a
 `subprocess.run(..., timeout=...)` that fires mid-`DUPLICATE` would leave
@@ -1614,6 +1670,7 @@ import logging
 import threading
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from app.ansible_runner import AnsibleRunner
@@ -1686,6 +1743,9 @@ class AnsibleOracleDeployer:
                 error=str(exc),
                 results=getattr(exc, "results", None),
             )
+
+    def deploy_prep(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("prep.yml", extra_vars=self._build_extra_vars()))
 
     def deploy_site(self, task_id: str) -> None:
         self._run_task(task_id, lambda: self.ansible.run_playbook("site.yml", extra_vars=self._build_extra_vars()))
@@ -1764,8 +1824,10 @@ class AnsibleOracleDeployer:
             "oracle_version": settings.ORACLE_VERSION,
             "db_name": settings.DB_NAME,
             "listener_port": settings.LISTENER_PORT,
-            "local_software_dir": settings.LOCAL_SOFTWARE_DIR,
-            "local_cert_relay_dir": settings.LOCAL_CERT_RELAY_DIR,
+            # Absolute paths: a relative copy/fetch path inside a role resolves
+            # against the role/playbook dirs, not the uvicorn working directory.
+            "local_software_dir": str(Path(settings.LOCAL_SOFTWARE_DIR).resolve()),
+            "local_cert_relay_dir": str(Path(settings.LOCAL_CERT_RELAY_DIR).resolve()),
         }
 ```
 
@@ -1805,6 +1867,14 @@ async def get_deployment_status():
         "vm3": settings.VM3_HOST,
         "vm4": settings.VM4_HOST,
     }
+
+
+@router.post("/prep")
+async def deploy_prep(background_tasks: BackgroundTasks):
+    """Host prep + Oracle RPM install on vm3 and vm4 (prep.yml) -- no listener/database"""
+    task_id = deployer.start_task("prep")
+    background_tasks.add_task(deployer.deploy_prep, task_id)
+    return {"status": "initiated", "task_id": task_id, "playbook": "prep.yml"}
 
 
 @router.post("/install")
@@ -2078,12 +2148,12 @@ if __name__ == "__main__":
 ```
 
 Port `8001`, not `8000` — this service runs side by side with
-`python-fastapi-mssql` on the same VM1, so it defaults to a different port
+`python-fastapi-mssql` on the same host, so it defaults to a different port
 rather than assuming it owns `8000`. Two separate `uvicorn` processes, two
 separate `.venv`s, two separate directories — nothing shared except the
 host.
 
-### `.env`
+### `.env.example` (copy to `.env`)
 
 ```bash
 DEBUG=False
@@ -2120,19 +2190,46 @@ password *and* the Data Guard broker connect password in this design, so
 treat it with the same care as the MSSQL build's `MSSQL_SA_PASSWORD`.
 
 ---
-## Part 6 — Install and run
+## Part 6 — Install and run (on VM3)
+
+This is exactly what was run on `devops_VM3` on 2026-11-29. Steps 1–2 are
+one-off bootstrap work that happens before Ansible exists. Everything after
+that is the project's own code.
 
 ```bash
-cd python-fastapi-oracle-dg
-python3 -m venv .venv
+# 1. EOL CentOS 8 repos -> vault (see Prerequisites), then controller packages
+sudo sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
+            -e 's|^#\?baseurl=http://mirror.centos.org|baseurl=https://vault.centos.org|' \
+            /etc/yum.repos.d/CentOS-Linux-*.repo
+sudo dnf -y install git python39 python39-pip
+
+# 2. SSH key -> vm4 (Part 1), clone (Part 2)
+ssh-keygen -q -t rsa -b 4096 -N '' -f ~/.ssh/id_rsa && ssh-copy-id devops@192.168.70.132
+git clone https://github.com/Mozahid84/my-devops-project.git ~/devops/my-devops-project
+cd ~/devops/my-devops-project/python-fastapi-oracle-dg
+mkdir -p logs software backups/oracle_dg_relay
+
+# 3. venv (python3.9 -- EL8's default python3 is 3.6, too old for ansible-core 2.13)
+python3.9 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
+ansible-galaxy collection install -r ansible/requirements.yml -p ./ansible/collections
+cp .env.example .env            # change ORACLE_PWD for anything beyond the lab
 
-# put the Oracle install zip in place before anything else
-ls software/LINUX.X64_193000_db_home.zip   # should exist -- see Prerequisites
+# 4. sanity checks
+python -m pytest -q             # 6 passed
+ansible all -m ping -o          # vm3 | SUCCESS (local), vm4 | SUCCESS (ssh)
+ansible-playbook ansible/playbooks/site.yml --syntax-check
 
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8001
+# 5. the RPM must be staged on each VM or in ./software
+ls /u01/stage/oracle-database-ee-19c-1.0-1.x86_64.rpm
+
+# 6. prep phase directly (or via the API, Part 7)
+ansible-playbook ansible/playbooks/prep.yml      # live: ok=27 changed=10 failed=0 per host; rerun changed=0
+
+# 7. the API
+uvicorn app.main:app --host 0.0.0.0 --port 8001
 ```
 
 Confirm it's up:
@@ -2154,18 +2251,19 @@ broker:
 ```bash
 curl -X POST http://localhost:8001/api/v1/deploy/full-dg
 ```
-Budget 2+ hours end to end (software transfer + silent install on two hosts
-+ `dbca` + active-database duplication over the network). Watch it live:
+Budget 1–2 hours end to end on 4 GB VMs (RPM install on two hosts, `dbca`,
+then active-database duplication over the network). Watch it live:
 ```bash
 tail -f logs/ansible.log
 ```
 
 **3. Or run it step by step**, if you want to see each stage individually —
-useful the first time through, since a failure in `dbca` or `runInstaller`
+useful the first time through, since a failure in the RPM install or `dbca`
 is much easier to diagnose from a single playbook's output than buried in a
 2-hour combined run:
 ```bash
-curl -X POST http://localhost:8001/api/v1/deploy/install     # site.yml: both VMs provisioned, primary DB created
+curl -X POST http://localhost:8001/api/v1/deploy/prep        # prep.yml: OS prep + Oracle RPM on both VMs (live-tested)
+curl -X POST http://localhost:8001/api/v1/deploy/install     # site.yml: prep again (no-op) + listener + primary DB on vm3
 curl -X POST http://localhost:8001/api/v1/deploy/standby      # standby.yml: RMAN duplication onto vm4
 curl -X POST http://localhost:8001/api/v1/deploy/dataguard    # dataguard.yml: broker configuration
 ```
@@ -2190,8 +2288,8 @@ vm4, and the broker configuration reporting `SUCCESS`.
 
 ## Part 8 — Build it: the Swagger UI way
 
-1. Open `http://<vm1-ip>:8001/api/docs` in a browser (or
-   `http://localhost:8001/api/docs` if you're on VM1 itself).
+1. Open `http://192.168.70.131:8001/api/docs` in a browser (VM3; open
+   port 8001 in VM3's firewalld first: `sudo firewall-cmd --add-port=8001/tcp`).
 2. Expand **deployment → POST /api/v1/deploy/ping**, **Try it out**,
    **Execute**. Confirm both hosts come back `"reachable"`.
 3. Expand **POST /api/v1/deploy/full-dg**, **Try it out**, **Execute** with
@@ -2236,34 +2334,93 @@ curl -X POST http://localhost:8001/api/v1/deploy/full-dg           # rebuild fro
 
 ---
 
-## Open questions to confirm before you run this
+## Changes from the original plan
 
-Because nothing here has been tested against VM3/VM4 yet, these are the
-places most likely to need a tweak once you do:
+These are the fixes made while turning the plan into running code on
+2026-11-29. Every listing above already includes them.
 
-1. **OS family/version.** This guide assumes RHEL-compatible 8.x (matching
-   VM1/VM2). If VM3/VM4 are a different distro or major version, the
-   package list in `prep.yml` and the `assert` in `site.yml` need updating
-   first — everything downstream depends on `yum`/`firewalld` working as
-   written.
-2. **Oracle edition/patch level.** This targets base 19.3 Enterprise
-   Edition with no Release Update applied. If you have a newer RU zip
-   instead of (or in addition to) the base 19.3 media, `oracle_zip_name`
-   and the `stage_software.yml`/`install_software.yml` pair need an extra
-   "apply RU via `datapatch`" step this guide doesn't include.
-3. **Storage layout.** `db_storage_type: FS` (plain filesystem) was chosen
-   to match the design doc's "keep it simple" framing. If you'd rather use
-   ASM (closer to a real production DG setup), most of `primary_db.yml`
-   and `duplicate_standby.yml` change shape — that's a meaningfully bigger
-   rewrite, not a variable flip.
-4. **Protection mode.** `MaxPerformance`/`ASYNC` was chosen because a lab
-   with one network path between two VMs has no redundancy to justify
-   `MaxAvailability`'s `SYNC` transport, which can stall primary commits if
-   the standby lags. Easy to change (`dg_protection_mode` var) if you want
-   to experiment with the stricter modes once the basic pair is healthy.
-5. **Memory sizing.** `-totalMemory 2048` (2 GB SGA+PGA) in the `dbca`
-   command is deliberately conservative for a lab VM — bump it in
-   `primary_db.yml` if VM3/VM4 have more than the 8 GB minimum this guide
-   assumes.
+### Environment / design decisions
 
----
+| Area | Original plan | Now | Why |
+|---|---|---|---|
+| Controller | VM1 (controller-only) | **VM3** (controller + primary, `ansible_connection=local`) | Code is cloned onto VM3 and run there; only the two Oracle VMs need to be on |
+| Install media | `LINUX.X64_193000_db_home.zip` + `runInstaller` + `orainstRoot.sh`/`root.sh` | **`oracle-database-ee-19c-1.0-1.x86_64.rpm`** + `oracle-database-preinstall-19c` | RPM already downloaded; no response file, no root scripts |
+| Paths | `/u01/app/oracle/...` | `/opt/oracle/...` (fixed by the RPM), bind-mounted from `/u01/oracle` | RPM isn't relocatable; root FS has only ~13 GB free |
+| Sizing | 8 GB+ RAM, `-totalMemory 2048`, 20 GB FRA | **4 GB RAM**, `db_total_memory_mb: 1536`, 10 GB FRA, +2 GB swapfile | Minimum resources for learning; 40 GB `/u01` disk per VM |
+| OS repos | assumed working | `prep.yml` repoints EOL CentOS 8 at `vault.centos.org` | `mirrorlist.centos.org` is gone, so every `dnf` failed |
+| Prep playbook | only `site.yml` | `prep.yml` + `POST /deploy/prep` added | Run and test prep/software on its own without `--tags` |
+| Collections | not mentioned | `ansible/requirements.yml` → `ansible.posix >=1.5,<2.0` | `mount`/`firewalld`/`selinux` aren't in ansible-core; 2.x needs core ≥ 2.15 |
+| Controller paths | relative `./software`, `./backups/...` | deployer passes **absolute** paths | relative `copy src:` inside a role resolves against role/playbook dirs, not the uvicorn cwd |
+
+### Bugs fixed in the plan's code (before or during the first run)
+
+1. **THP via `GRUB_CMDLINE_LINUX` overwrite.** The plan replaced the whole
+   line with a hardcoded value, which would drop the host's existing
+   `root=`/`resume=` arguments. Now: `grubby --update-kernel=ALL
+   --args=transparent_hugepage=never`, plus the runtime `/sys` toggle.
+   (In practice, the preinstall RPM had already set it.)
+2. **`listener.yml` Jinja precedence.** `inventory_hostname == 'vm3' |
+   ternary(...)` applies the filter to the string `'vm3'` alone. Now the
+   comparison is in parentheses.
+3. **`duplicate_standby.yml` `when` was a quoted string.** It was always
+   truthy, so the RMAN duplicate would rerun on every rerun. Now it's a real
+   expression.
+4. **`SET HEAT OFF`** typo, corrected to `SET HEADING OFF`.
+5. **`v\$database` in quoted heredocs.** Inside `<<'EOF'` nothing is
+   expanded, so `\$` reached sqlplus literally. Now `v$database`/`v$instance`.
+6. **Hardcoded `.../oradata/orcl/stdbyredoN.log`.** dbca never creates that
+   directory, and `WHENEVER SQLERROR CONTINUE` hid the failure. Now dbca
+   runs with `-useOMF true` and standby redo logs are added without a file
+   name. The standby's duplicate inherits `db_create_file_dest` and creates
+   its own `.../ORCL_S/...` files.
+7. **`-archiveLogMode ARCHIVELOG`** isn't a dbca 19c flag (`-enableArchive
+   true` is enough), and the duplicate `-silent` was removed.
+8. **Manual `log_archive_dest_2`** on both sides would make the 19c broker
+   reject `ADD DATABASE` (ORA-16698). Removed; the broker sets up transport.
+9. **Standby `audit_file_dest`.** The SPFILE copied from the primary points
+   at `.../admin/orcl_p/adump`, which doesn't exist on vm4. Now it's `SET`
+   to `.../admin/orcl_s/adump` in the duplicate, and that directory, the
+   oradata and FRA parents are created oracle-owned (not root-owned).
+10. **Static listener entry** for `<db_unique_name>` (as well as
+    `_DGMGRL`), so RMAN's AUXILIARY connection reaches the NOMOUNT standby
+    before it registers dynamically. `tnsnames.ora` service names now use
+    the `db_unique_name` variables instead of `{{ db_name }}_p/_s`.
+11. **Redo apply restart on reruns.** `RECOVER MANAGED STANDBY` now only
+    runs right after a fresh duplicate; on reruns the broker manages apply.
+12. **`tasks/main.yml` / `site.yml`** referenced the removed
+    `stage_software.yml`.
+13. **`prep.yml` idempotency.** With the bind mount, `/u01/oracle` and
+    `/opt/oracle` are the same inode, and a `mode: 0755` on one fought the
+    oracle-owned `0775` on the other (`changed` on every run). The mode was
+    dropped from the create step.
+
+## Live run log
+
+| Date | Step | Result |
+|---|---|---|
+| 2026-11-29 | VM3/VM4: 3 → 4 GB RAM, +40 GB NVMe disk, `/u01` xfs by label | ✅ (see Prerequisites for the snapshot/consolidation gotcha) |
+| 2026-11-29 | CentOS 8 repos → vault | ✅ (bootstrap by hand, now also in `prep.yml`) |
+| 2026-11-29 | RPM uploaded to `/u01/stage` on both VMs, `rpm -K` digests OK | ✅ |
+| 2026-11-29 | VM3 controller: git, python3.9 venv, `pip install -r`, `ansible.posix` 1.6.2, pytest 6 passed, `ansible all -m ping` | ✅ |
+| 2026-11-29 | `ansible-playbook ansible/playbooks/prep.yml` | ✅ `ok=27 changed=10 failed=0` per host; rerun `changed=0` |
+| 2026-11-29 | Verified by hand: `sqlplus -V` = 19.3.0.0.0, `/opt/oracle` bind from `/u01/oracle`, 4 GB swap, SELinux permissive, THP `[never]`, oracle in dba/oper/backupdba/dgdba/kmdba/racdba | ✅ |
+| next | `site.yml` (listener + dbca primary on vm3) → `standby.yml` → `dataguard.yml` → `validate.yml` | not yet run |
+
+## Still open
+
+1. **Primary/standby/broker phases are untested.** Expect at least one snag
+   in `dbca` or the RMAN duplicate on 4 GB VMs (memory, or the
+   listener/NOMOUNT connection). Check
+   `/opt/oracle/cfgtoollogs/dbca/` and the alert log under
+   `/opt/oracle/diag/rdbms/` first.
+2. **Release Update.** This is base 19.3 with no RU. Applying one means
+   OPatch plus `datapatch`, which isn't covered.
+3. **Storage.** `db_storage_type: FS` (plain filesystem). ASM would be a
+   much bigger rewrite.
+4. **Protection mode.** `MaxPerformance`/`ASYNC` by default
+   (`dg_protection_mode`). Try the stricter modes once the pair is healthy.
+5. **Teardown with the RPM.** In
+   [`oracle-rewind-and-teardown-implementation.md`](oracle-rewind-and-teardown-implementation.md),
+   `uninstall.yml` should become `dnf remove oracle-database-ee-19c` (plus
+   unmounting the bind mount and wiping `/u01/oracle`) instead of the zip's
+   `deinstall` tool. See the note at the top of that doc.

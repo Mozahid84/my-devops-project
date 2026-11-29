@@ -16,6 +16,25 @@
 > test, especially the `deinstall` step (Part 3 below), which has a
 > real reputation for being finicky about silent/non-interactive mode.
 
+> **Update 2026-11-29 (applies to everything below):** the build this doc extends is now
+> real code in `python-fastapi-oracle-dg/`, with three changes that affect this doc:
+> **(1)** the controller is **`devops_VM3`** itself (the code is cloned there, `vm3` uses
+> `ansible_connection=local`, and only `vm4` is reached over SSH), so read "VM1" /
+> "`<vm1-ip>`" below as VM3 / `192.168.70.131`; **(2)** Oracle is installed from the
+> **RPM** (`oracle-database-ee-19c-1.0-1.x86_64.rpm`), not the zip, so
+> `ORACLE_BASE=/opt/oracle`, `ORACLE_HOME=/opt/oracle/product/19c/dbhome_1`, inventory
+> `/opt/oracle/oraInventory`, physically on the `/u01` disk through a bind mount;
+> **(3)** datafiles are OMF (`db_create_file_dest=/opt/oracle/oradata`, files under
+> `.../ORCL_P/` and `.../ORCL_S/`). See "Changes from the original plan" in
+> [`oracle-fastapi-build-from-scratch.md`](oracle-fastapi-build-from-scratch.md#changes-from-the-original-plan).
+>
+> **Teardown impact of the RPM:** `uninstall.yml`'s `deinstall` step (Part 3) doesn't fit an
+> RPM install. Use `dnf remove -y oracle-database-ee-19c` (optionally also
+> `oracle-database-preinstall-19c`), then `umount /opt/oracle`, remove its fstab bind
+> entry, and `rm -rf /u01/oracle/*` (plus `/u01/swapfile` and its fstab line, if you
+> want a fully bare `/u01`). The staged RPM at `/u01/stage/` sits beside `software/`
+> and, like it, must **not** be deleted: it can't be re-downloaded by script.
+
 ## Context
 
 `python-fastapi-oracle-dg/` (per the build guide) has no reverse path at

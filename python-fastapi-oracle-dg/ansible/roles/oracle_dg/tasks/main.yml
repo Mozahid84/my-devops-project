@@ -6,11 +6,6 @@
   tags:
     - always
 
-- name: Include software staging tasks
-  include_tasks: stage_software.yml
-  tags:
-    - always
-
 - name: Include software install tasks
   include_tasks: install_software.yml
   tags:

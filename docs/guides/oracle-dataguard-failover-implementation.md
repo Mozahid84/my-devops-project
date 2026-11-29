@@ -18,6 +18,18 @@
 > record of a working build** — nothing here has run against `devops_VM3`/
 > `devops_VM4` yet.
 
+> **Update 2026-11-29 (applies to everything below):** the build this doc extends is now
+> real code in `python-fastapi-oracle-dg/`, with three changes that affect this doc:
+> **(1)** the controller is **`devops_VM3`** itself (the code is cloned there, `vm3` uses
+> `ansible_connection=local`, and only `vm4` is reached over SSH), so read "VM1" /
+> "`<vm1-ip>`" below as VM3 / `192.168.70.131`; **(2)** Oracle is installed from the
+> **RPM** (`oracle-database-ee-19c-1.0-1.x86_64.rpm`), not the zip, so
+> `ORACLE_BASE=/opt/oracle`, `ORACLE_HOME=/opt/oracle/product/19c/dbhome_1`, inventory
+> `/opt/oracle/oraInventory`, physically on the `/u01` disk through a bind mount;
+> **(3)** datafiles are OMF (`db_create_file_dest=/opt/oracle/oradata`, files under
+> `.../ORCL_P/` and `.../ORCL_S/`). See "Changes from the original plan" in
+> [`oracle-fastapi-build-from-scratch.md`](oracle-fastapi-build-from-scratch.md#changes-from-the-original-plan).
+
 ## Design thinking
 
 **Why switchover and failover are two separate playbooks, not one endpoint
