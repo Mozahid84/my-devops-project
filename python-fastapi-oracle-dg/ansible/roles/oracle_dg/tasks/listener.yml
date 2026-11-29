@@ -43,6 +43,12 @@
   become: yes
   become_user: "{{ oracle_user }}"
   shell: "{{ oracle_home }}/bin/lsnrctl status {{ listener_name }}"
+  # lsnrctl needs ORACLE_HOME in its environment (become_user does not load
+  # .bash_profile): without it, it can't find its message files or tnslsnr --
+  # "Message 1070 not found ... TNS-12545 ... Linux Error: 2" on the first live run.
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
   register: lsnrctl_status
   failed_when: false
   changed_when: false
@@ -54,6 +60,9 @@
   become: yes
   become_user: "{{ oracle_user }}"
   shell: "{{ oracle_home }}/bin/lsnrctl start {{ listener_name }}"
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
   when: "'STATUS of the LISTENER' not in lsnrctl_status.stdout"
   tags:
     - listener

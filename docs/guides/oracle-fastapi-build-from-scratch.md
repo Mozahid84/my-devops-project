@@ -668,6 +668,12 @@ primary, and the broker on either side needs to reach the other for
   become: yes
   become_user: "{{ oracle_user }}"
   shell: "{{ oracle_home }}/bin/lsnrctl status {{ listener_name }}"
+  # lsnrctl needs ORACLE_HOME in its environment (become_user does not load
+  # .bash_profile): without it, it can't find its message files or tnslsnr --
+  # "Message 1070 not found ... TNS-12545 ... Linux Error: 2" on the first live run.
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
   register: lsnrctl_status
   failed_when: false
   changed_when: false
@@ -679,6 +685,9 @@ primary, and the broker on either side needs to reach the other for
   become: yes
   become_user: "{{ oracle_user }}"
   shell: "{{ oracle_home }}/bin/lsnrctl start {{ listener_name }}"
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
   when: "'STATUS of the LISTENER' not in lsnrctl_status.stdout"
   tags:
     - listener
@@ -694,6 +703,9 @@ primary, and the broker on either side needs to reach the other for
   become: yes
   become_user: "{{ oracle_user }}"
   shell: "{{ oracle_home }}/bin/lsnrctl restart {{ listener_name }}"
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
   failed_when: false
 ```
 
@@ -1610,6 +1622,7 @@ class Settings(BaseSettings):
     # SSH configuration
     SSH_PORT: int = int(os.getenv("SSH_PORT", "22"))
     SSH_KEY_PATH: str = os.getenv("SSH_KEY_PATH", "~/.ssh/id_rsa")
+    SSH_PASSWORD: str = os.getenv("SSH_PASSWORD", "")  # read by routes/health.py (shared with the MSSQL service); key auth is the normal path
     SSH_TIMEOUT: int = int(os.getenv("SSH_TIMEOUT", "30"))
 
     # Software staging / relay
@@ -2393,6 +2406,20 @@ These are the fixes made while turning the plan into running code on
     `/opt/oracle` are the same inode, and a `mode: 0755` on one fought the
     oracle-owned `0775` on the other (`changed` on every run). The mode was
     dropped from the create step.
+14. **`lsnrctl` without `ORACLE_HOME`** (found on the first live `site.yml`
+    run). `become_user: oracle` doesn't load `.bash_profile`, so the
+    listener tasks/handler ran `lsnrctl` with no Oracle environment. It
+    failed with *"Message 1070 not found; No message file for
+    product=network … TNS-12545 … Linux Error: 2"*. The listener tasks and
+    the restart handler now pass `ORACLE_HOME`/`ORACLE_BASE`, like the
+    sqlplus/dbca tasks already did. The rendered `listener.ora` itself was
+    fine. Started by hand with the environment, it served `orcl_p` and
+    `orcl_p_DGMGRL` on `192.168.70.131:1521`.
+15. **FastAPI-side:** `routes/health.py`, copied from the MSSQL service,
+    read `settings.SSH_PASSWORD`, which this config didn't define. That's
+    now an empty-default setting. Separately, `AnsibleRunner` now finds
+    `ansible-playbook` next to the running Python, so starting
+    `.venv/bin/uvicorn` without activating the venv works.
 
 ## Live run log
 
@@ -2404,6 +2431,8 @@ These are the fixes made while turning the plan into running code on
 | 2026-11-29 | VM3 controller: git, python3.9 venv, `pip install -r`, `ansible.posix` 1.6.2, pytest 6 passed, `ansible all -m ping` | ✅ |
 | 2026-11-29 | `ansible-playbook ansible/playbooks/prep.yml` | ✅ `ok=27 changed=10 failed=0` per host; rerun `changed=0` |
 | 2026-11-29 | Verified by hand: `sqlplus -V` = 19.3.0.0.0, `/opt/oracle` bind from `/u01/oracle`, 4 GB swap, SELinux permissive, THP `[never]`, oracle in dba/oper/backupdba/dgdba/kmdba/racdba | ✅ |
+| 2026-11-29 | uvicorn on VM3 :8001, Swagger at `http://192.168.70.131:8001/api/docs` | ✅ after fixes 15 (venv PATH, `SSH_PASSWORD`) |
+| 2026-11-29 | `POST /deploy/install` (`site.yml`) attempt 1 | ❌ at "Start listener" (fix 14), prep/install steps were no-ops |
 | next | `site.yml` (listener + dbca primary on vm3) → `standby.yml` → `dataguard.yml` → `validate.yml` | not yet run |
 
 ## Still open

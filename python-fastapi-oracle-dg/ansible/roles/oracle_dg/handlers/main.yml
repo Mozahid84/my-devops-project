@@ -5,4 +5,7 @@
   become: yes
   become_user: "{{ oracle_user }}"
   shell: "{{ oracle_home }}/bin/lsnrctl restart {{ listener_name }}"
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
   failed_when: false
