@@ -84,8 +84,22 @@ class AnsibleOracleDeployer:
 
     def _run_task(self, task_id: str, action) -> None:
         self._update(task_id, status="running")
+        operation = next((t["operation"] for t in self.get_history() if t["task_id"] == task_id), "?")
+        logger.info(f"Task {task_id} ({operation}) running")
         try:
             result = action()
+            # A single run_playbook() returns normally even when ansible-playbook
+            # exits non-zero -- the original code marked those "success" (seen
+            # live: three failed site.yml runs all showed success in /history).
+            if isinstance(result, dict) and result.get("success") is False:
+                error = f"{result.get('playbook')} exited with rc={result.get('return_code')}"
+                fatal = [line for line in str(result.get("stdout", "")).splitlines() if "fatal:" in line or "FAILED!" in line]
+                if fatal:
+                    error += f": {fatal[-1][:500]}"
+                logger.error(f"Task {task_id} ({operation}) failed -- {error}")
+                self._update(task_id, status="failed", completed_at=datetime.now().isoformat(), error=error, results=result)
+                return
+            logger.info(f"Task {task_id} ({operation}) succeeded")
             self._update(
                 task_id,
                 status="success",
@@ -93,7 +107,7 @@ class AnsibleOracleDeployer:
                 results=result,
             )
         except Exception as exc:
-            logger.exception("Deployment task failed")
+            logger.exception(f"Deployment task {task_id} ({operation}) failed")
             self._update(
                 task_id,
                 status="failed",

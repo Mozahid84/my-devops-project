@@ -10,17 +10,22 @@ logger = logging.getLogger(__name__)
 
 
 @router.get("/latest")
-async def get_latest_logs(lines: int = 100):
+async def get_latest_logs(lines: int = 100, source: str = "app"):
     """Get latest log entries
-    
+
     Args:
         lines: Number of lines to return (default 100)
+        source: "app" (FastAPI events: requests received, task running/succeeded/failed)
+                or "ansible" (full ansible-playbook output, the live progress of a run)
     """
     from app.config import settings
-    
+
+    if source not in ("app", "ansible"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="source must be 'app' or 'ansible'")
+
     try:
         log_dir = settings.LOG_DIR
-        log_file = os.path.join(log_dir, "app.log")
+        log_file = os.path.join(log_dir, f"{source}.log")
         
         if not os.path.exists(log_file):
             return {

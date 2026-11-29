@@ -1766,8 +1766,22 @@ class AnsibleOracleDeployer:
 
     def _run_task(self, task_id: str, action) -> None:
         self._update(task_id, status="running")
+        operation = next((t["operation"] for t in self.get_history() if t["task_id"] == task_id), "?")
+        logger.info(f"Task {task_id} ({operation}) running")
         try:
             result = action()
+            # A single run_playbook() returns normally even when ansible-playbook
+            # exits non-zero -- the original code marked those "success" (seen
+            # live: three failed site.yml runs all showed success in /history).
+            if isinstance(result, dict) and result.get("success") is False:
+                error = f"{result.get('playbook')} exited with rc={result.get('return_code')}"
+                fatal = [line for line in str(result.get("stdout", "")).splitlines() if "fatal:" in line or "FAILED!" in line]
+                if fatal:
+                    error += f": {fatal[-1][:500]}"
+                logger.error(f"Task {task_id} ({operation}) failed -- {error}")
+                self._update(task_id, status="failed", completed_at=datetime.now().isoformat(), error=error, results=result)
+                return
+            logger.info(f"Task {task_id} ({operation}) succeeded")
             self._update(
                 task_id,
                 status="success",
@@ -1775,7 +1789,7 @@ class AnsibleOracleDeployer:
                 results=result,
             )
         except Exception as exc:
-            logger.exception("Deployment task failed")
+            logger.exception(f"Deployment task {task_id} ({operation}) failed")
             self._update(
                 task_id,
                 status="failed",
@@ -2474,6 +2488,23 @@ These are the fixes made while turning the plan into running code on
     `dbca` when free RAM is low (here because of the duplicate run). dbca
     now runs with `-J-Doracle.assistants.dbca.validate.ConfigurationParams=false`,
     which skips that probe. SGA+PGA are still capped by `-totalMemory`.
+18. **`/history` marked failed playbooks `success`.** `run_playbook()`
+    returns normally when `ansible-playbook` exits non-zero, and `_run_task`
+    only treated exceptions as failures. All four 2026-11-29 `site.yml`
+    runs showed `success`, though three had failed. A result with
+    `success: false` now sets `status: failed` with
+    `error: "<playbook> exited with rc=N: <last fatal line>"`. (Upstream
+    `python-fastapi-mssql/app/deployer.py` has the same bug for its
+    single-playbook endpoints. It isn't changed here.)
+19. **SYS password in `/status`.** Both the `-e` JSON in `command` and
+    ansible's `-v` output (`dbca -sysPassword '…'`) echoed it. Any
+    extra-var whose name contains `pwd`/`password`/`secret` is now masked
+    as `********` in `command`/`stdout`/`stderr`. (`logs/ansible.log` on
+    VM3's disk still has it; it's a local lab file.)
+20. **`GET /logs/latest` only read `app.log`.** That file only records
+    "request received" lines, so it looked stuck during a run. It now takes
+    `source=app|ansible`, and the deployer writes task running, succeeded
+    and failed lines to `app.log`.
 
 ## Live run log
 
@@ -2488,7 +2519,8 @@ These are the fixes made while turning the plan into running code on
 | 2026-11-29 | uvicorn on VM3 :8001, Swagger at `http://192.168.70.131:8001/api/docs` | ✅ after fixes 15 (venv PATH, `SSH_PASSWORD`) |
 | 2026-11-29 | `POST /deploy/install` (`site.yml`) attempt 1 | ❌ at "Start listener" (fix 14), prep/install steps were no-ops |
 | 2026-11-29 | `POST /deploy/install` attempt 2 (after fix 14) | ⚠️ double-click → two runs (fix 16); one `dbca` died (DBT-50000, fix 17), the other carried on: listener up, `dbca` 46% at 11:3x |
-| next | `site.yml` (listener + dbca primary on vm3) → `standby.yml` → `dataguard.yml` → `validate.yml` | not yet run |
+| 2026-11-29 | …same run, finished 11:38 | ✅ `site.yml` (`p=47491`): dbca 100% at 11:38:13 (`orcl_p`, SID `orcl`), 4 standby redo log groups, DG params, `orapworcl` relayed; recap vm3 `ok=37 changed=7 failed=0`, vm4 `failed=0` |
+| next | `standby.yml` → `dataguard.yml` → `validate.yml` | not yet run |
 
 ## Still open
 

@@ -96,3 +96,37 @@ def test_install_endpoint_returns_409_while_busy(client, monkeypatch):
     response = client.post("/api/v1/deploy/install")
     assert response.status_code == 409
     assert "still" in response.json()["detail"]
+
+
+def test_nonzero_playbook_exit_marks_task_failed(monkeypatch):
+    """run_playbook returns normally on rc!=0; the task must still end up 'failed'."""
+    from app.deployer import AnsibleOracleDeployer
+
+    deployer = AnsibleOracleDeployer()
+    monkeypatch.setattr(deployer.ansible, "run_playbook", lambda *a, **k: {
+        "success": False, "return_code": 2, "playbook": "site.yml",
+        "stdout": "TASK [x]\nfatal: [vm3]: FAILED! => {\"msg\": \"boom\"}\n"})
+    task_id = deployer.start_task("site")
+    deployer.deploy_site(task_id)
+    task = deployer.get_history()[0]
+    assert task["status"] == "failed"
+    assert "rc=2" in task["error"] and "boom" in task["error"]
+
+
+def test_passwords_are_masked_in_run_results(monkeypatch, tmp_path):
+    import subprocess
+    from app.ansible_runner import AnsibleRunner
+
+    runner = AnsibleRunner()
+    runner.playbook_dir = tmp_path
+    (tmp_path / "site.yml").write_text("---\n")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a[0], 0, stdout="cmd: dbca -sysPassword 'S3cret!x'", stderr=""))
+    result = runner.run_playbook("site.yml", extra_vars={"oracle_pwd": "S3cret!x", "db_name": "orcl"})
+    assert "S3cret!x" not in result["command"] + result["stdout"]
+    assert "orcl" in result["command"]
+
+
+def test_latest_logs_can_read_ansible_log(client):
+    assert client.get("/api/v1/logs/latest", params={"source": "nope"}).status_code == 400
+    assert client.get("/api/v1/logs/latest", params={"source": "ansible", "lines": 5}).status_code == 200
