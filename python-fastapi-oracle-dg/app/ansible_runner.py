@@ -32,6 +32,12 @@ class AnsibleRunner:
         if resolved:
             return resolved
 
+        # uvicorn started as .venv/bin/uvicorn without activating the venv:
+        # PATH lacks .venv/bin, but ansible-playbook sits next to the running python.
+        sibling = Path(sys.executable).parent / self.command
+        if sibling.exists():
+            return str(sibling)
+
         if os.name == "nt":
             scripts_dir = Path(sys.prefix) / "Scripts"
             candidate = scripts_dir / f"{self.command}.exe"

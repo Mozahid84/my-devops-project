@@ -14,7 +14,7 @@ async def health_check():
     return {
         "status": "healthy",
         "timestamp": datetime.now().isoformat(),
-        "service": "MSSQL Deployment API",
+        "service": "Oracle Data Guard Deployment API",
         "version": "1.0.0"
     }
 

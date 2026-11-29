@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     # SSH configuration
     SSH_PORT: int = int(os.getenv("SSH_PORT", "22"))
     SSH_KEY_PATH: str = os.getenv("SSH_KEY_PATH", "~/.ssh/id_rsa")
+    SSH_PASSWORD: str = os.getenv("SSH_PASSWORD", "")  # read by routes/health.py (shared with the MSSQL service); key auth is the normal path
     SSH_TIMEOUT: int = int(os.getenv("SSH_TIMEOUT", "30"))
 
     # Software staging / relay

@@ -54,3 +54,19 @@ def test_full_dg_sequence_stops_on_site_failure(monkeypatch):
     with pytest.raises(SequenceStepError):
         deployer._run_full_dg_sequence()
     assert calls == ["site.yml"]
+
+
+@pytest.mark.parametrize("path", ["/api/v1/health/check", "/api/v1/health/ready", "/api/v1/health/live"])
+def test_health_endpoints_do_not_crash(client, path):
+    """health.py is shared with the MSSQL service; it must only read settings this config defines."""
+    assert client.get(path).status_code != 500
+
+
+def test_runner_finds_ansible_next_to_python_without_venv_on_path(monkeypatch, tmp_path):
+    """uvicorn started as .venv/bin/uvicorn (venv not activated) must still find ansible-playbook."""
+    from app.ansible_runner import AnsibleRunner
+
+    (tmp_path / "ansible-playbook").write_text("")
+    monkeypatch.setattr("app.ansible_runner.shutil.which", lambda name: None)
+    monkeypatch.setattr("app.ansible_runner.sys.executable", str(tmp_path / "python"))
+    assert AnsibleRunner()._resolve_command() == str(tmp_path / "ansible-playbook")
