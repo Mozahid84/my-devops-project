@@ -2587,7 +2587,7 @@ These are the fixes made while turning the plan into running code on
 | 2026-11-29 | `POST /deploy/install` (`site.yml`) attempt 1 | ❌ at "Start listener" (fix 14), prep/install steps were no-ops |
 | 2026-11-29 | `POST /deploy/install` attempt 2 (after fix 14) | ⚠️ double-click → two runs (fix 16); one `dbca` died (DBT-50000, fix 17), the other carried on: listener up, `dbca` 46% at 11:3x |
 | 2026-11-29 | …same run, finished 11:38 | ✅ `site.yml` (`p=47491`): dbca 100% at 11:38:13 (`orcl_p`, SID `orcl`), 4 standby redo log groups, DG params, `orapworcl` relayed; recap vm3 `ok=37 changed=7 failed=0`, vm4 `failed=0` |
-| 2026-12-03 | `POST /deploy/standby` | ⏳ running: `standby_prep` OK (NOMOUNT instance up on VM4, reachable via `ORCL_S`), RMAN `DUPLICATE ... FROM ACTIVE DATABASE` in progress since 09:43 |
+| 2026-12-03 | `POST /deploy/standby` | ✅ 09:43→09:46 (3 min): `standby_prep` (NOMOUNT on VM4, `ORCL_S` reachable), RMAN active duplicate, MRP started; recap vm4 `ok=12 changed=7 failed=0`. Verified: VM3 `orcl_p PRIMARY READ WRITE`, VM4 `orcl_s PHYSICAL STANDBY MOUNTED`, MRP running, waiting for seq 7 (redo transport comes with the broker) |
 | next | `dataguard.yml` → `validate.yml` | not yet run |
 
 ## Still open
