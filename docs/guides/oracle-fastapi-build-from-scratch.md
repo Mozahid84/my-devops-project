@@ -214,6 +214,7 @@ listener_name: "LISTENER"
 listener_port: 1521
 
 oracle_pwd: "OracleStr0ng!Passw0rd"          # SYS/SYSTEM password, also DG broker password
+oracle_os_password: "{{ oracle_pwd }}"       # Linux password of the oracle OS user (lab: same value)
 character_set: "AL32UTF8"
 db_storage_type: "FS"                          # filesystem storage, not ASM -- simplest for a 2-node lab
 db_data_dir: "/opt/oracle/oradata"
@@ -364,11 +365,15 @@ blips, appropriate for a lab with a single network path between VM3 and VM4.
     append: yes
   tags: [prep, users]
 
+# update_password: always + a fixed salt. The preinstall RPM creates the
+# oracle user before this runs, so the original "on_create" never set a
+# password: the account was found locked ("!!") on 2026-12-03. A fixed salt
+# keeps the hash stable, so this stays idempotent (no "changed" on every run).
 - name: Set the oracle user's password (lab convenience for su - oracle)
   user:
     name: "{{ oracle_user }}"
-    password: "{{ oracle_pwd | password_hash('sha512') }}"
-    update_password: on_create
+    password: "{{ oracle_os_password | password_hash('sha512', 'oracledglab') }}"
+    update_password: always
   tags: [prep, users]
 
 - name: Hand /opt/oracle (bind mount) and the stage dir to the oracle user
@@ -2401,6 +2406,65 @@ curl -X POST http://localhost:8001/api/v1/deploy/full-dg           # rebuild fro
 
 ---
 
+## Lab credentials and where to look (logs)
+
+> Passwords are deliberately **not** written in this doc (the GitHub mirror
+> is public). The single source is `ORACLE_PWD` in
+> `python-fastapi-oracle-dg/.env` on VM3 (copied from `.env.example`), which
+> the API passes to Ansible as `oracle_pwd`. Without `.env`, the fallback is
+> `oracle_pwd` in `ansible/roles/oracle_dg/defaults/main.yml`. Below,
+> `<ORACLE_PWD>` means that value.
+
+### Credentials
+
+| What | User | Password | Where it's set |
+|---|---|---|---|
+| VM3/VM4 Linux login (SSH) | `devops` | set when the VM was built | VM build; passwordless sudo |
+| Linux `oracle` OS user | `oracle` | `<ORACLE_PWD>` | `oracle_os_password` (defaults to `oracle_pwd`), `prep.yml` |
+| Database `SYS` / `SYSTEM` | `sys` / `system` | `<ORACLE_PWD>` | `oracle_pwd` / `ORACLE_PWD` → `dbca -sysPassword/-systemPassword` |
+| PDB admin (`orclpdb1`) | `pdbadmin` | `<ORACLE_PWD>` | `dbca -pdbAdminPassword` |
+| Data Guard broker (`dgmgrl`) | `sys` | `<ORACLE_PWD>` | same SYS password; password file `orapworcl` copied vm3 → vm4 |
+
+- Becoming `oracle` doesn't need its password: `sudo -iu oracle` (as
+  `devops`) gives a login shell with `ORACLE_HOME`/`ORACLE_SID`/`PATH`
+  already set by `.bash_profile`.
+- The `oracle` password is only for `su - oracle` or a direct login. **On
+  2026-12-03 it turned out never to have been set.** The account was locked
+  (`!!`), because the preinstall RPM creates the user before `prep.yml` runs
+  and the task used `update_password: on_create`. Now it uses
+  `update_password: always` with a fixed salt, so it's idempotent. On VMs
+  prepped before that fix, either rerun `POST /deploy/prep` (when nothing
+  else is running) or set it by hand: `sudo passwd oracle`.
+- Connect strings: `sqlplus / as sysdba` (as oracle, local),
+  `sqlplus sys/'<ORACLE_PWD>'@ORCL_P as sysdba`, `@ORCL_S` for
+  the standby, and
+  `dgmgrl sys/'<ORACLE_PWD>'@ORCL_P "SHOW CONFIGURATION"`.
+
+### Log files to tail
+
+| What | Host | Path / command |
+|---|---|---|
+| Every playbook run, live | VM3 | `tail -f ~/devops/my-devops-project/python-fastapi-oracle-dg/logs/ansible.log` (or Swagger `GET /logs/latest?source=ansible`) |
+| API events (task running/succeeded/failed) | VM3 | `.../python-fastapi-oracle-dg/logs/app.log` (or `GET /logs/latest`) |
+| uvicorn itself | VM3 | `.../python-fastapi-oracle-dg/logs/uvicorn.out` |
+| **Primary DB alert log** | VM3 | `sudo tail -f /opt/oracle/diag/rdbms/orcl_p/orcl/trace/alert_orcl.log` |
+| **Standby DB alert log** | VM4 | `sudo tail -f /opt/oracle/diag/rdbms/orcl_s/orcl/trace/alert_orcl.log` |
+| Listener | VM3 / VM4 | `sudo tail -f /opt/oracle/diag/tnslsnr/devops_VM3/listener/trace/listener.log` (VM4: `devops_VM4`) |
+| dbca (primary creation) | VM3 | `sudo tail -f /opt/oracle/cfgtoollogs/dbca/orcl_p/orcl_p.log` |
+| Broker (after `dataguard.yml`) | both | `sudo tail -f /opt/oracle/diag/rdbms/orcl_p/orcl/trace/drcorcl.log` (VM4: `orcl_s`) |
+
+**During the RMAN duplicate (`standby.yml`), `ansible.log` stays on the
+`Run RMAN duplication` task until RMAN finishes.** Ansible's `shell`
+captures RMAN's output and only writes it out at the end. Watch it live from
+the database side instead: the standby alert log on VM4 (restores, then
+`MRP`/redo apply), the primary alert log on VM3 (archive log switches for the
+copy), or the copy progress on the primary:
+```sql
+-- on VM3: sudo -iu oracle; sqlplus / as sysdba
+SELECT sid, opname, ROUND(sofar/totalwork*100,1) pct, time_remaining secs_left
+FROM v$session_longops WHERE totalwork > 0 AND sofar < totalwork;
+```
+
 ## Changes from the original plan
 
 These are the fixes made while turning the plan into running code on
@@ -2496,6 +2560,9 @@ These are the fixes made while turning the plan into running code on
     `error: "<playbook> exited with rc=N: <last fatal line>"`. The same
     bug, together with fixes 15 (venv `PATH`), 19 and 20, was fixed in
     `python-fastapi-mssql/` too (see its `CHANGELOG.md`).
+21. **`oracle` OS password never set** (found 2026-12-03, account locked
+    `!!`). See "Lab credentials" above: `update_password: always` + fixed
+    salt, new `oracle_os_password` var (defaults to `oracle_pwd`).
 19. **SYS password in `/status`.** Both the `-e` JSON in `command` and
     ansible's `-v` output (`dbca -sysPassword '…'`) echoed it. Any
     extra-var whose name contains `pwd`/`password`/`secret` is now masked
@@ -2520,7 +2587,8 @@ These are the fixes made while turning the plan into running code on
 | 2026-11-29 | `POST /deploy/install` (`site.yml`) attempt 1 | ❌ at "Start listener" (fix 14), prep/install steps were no-ops |
 | 2026-11-29 | `POST /deploy/install` attempt 2 (after fix 14) | ⚠️ double-click → two runs (fix 16); one `dbca` died (DBT-50000, fix 17), the other carried on: listener up, `dbca` 46% at 11:3x |
 | 2026-11-29 | …same run, finished 11:38 | ✅ `site.yml` (`p=47491`): dbca 100% at 11:38:13 (`orcl_p`, SID `orcl`), 4 standby redo log groups, DG params, `orapworcl` relayed; recap vm3 `ok=37 changed=7 failed=0`, vm4 `failed=0` |
-| next | `standby.yml` → `dataguard.yml` → `validate.yml` | not yet run |
+| 2026-12-03 | `POST /deploy/standby` | ⏳ running: `standby_prep` OK (NOMOUNT instance up on VM4, reachable via `ORCL_S`), RMAN `DUPLICATE ... FROM ACTIVE DATABASE` in progress since 09:43 |
+| next | `dataguard.yml` → `validate.yml` | not yet run |
 
 ## Still open
 

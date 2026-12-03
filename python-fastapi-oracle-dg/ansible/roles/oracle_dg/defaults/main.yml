@@ -41,6 +41,7 @@ listener_name: "LISTENER"
 listener_port: 1521
 
 oracle_pwd: "OracleStr0ng!Passw0rd"          # SYS/SYSTEM password, also DG broker password
+oracle_os_password: "{{ oracle_pwd }}"       # Linux password of the oracle OS user (lab: same value)
 character_set: "AL32UTF8"
 db_storage_type: "FS"                          # filesystem storage, not ASM -- simplest for a 2-node lab
 db_data_dir: "/opt/oracle/oradata"

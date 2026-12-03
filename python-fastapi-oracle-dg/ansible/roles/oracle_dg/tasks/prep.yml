@@ -116,11 +116,15 @@
     append: yes
   tags: [prep, users]
 
+# update_password: always + a fixed salt. The preinstall RPM creates the
+# oracle user before this runs, so the original "on_create" never set a
+# password: the account was found locked ("!!") on 2026-12-03. A fixed salt
+# keeps the hash stable, so this stays idempotent (no "changed" on every run).
 - name: Set the oracle user's password (lab convenience for su - oracle)
   user:
     name: "{{ oracle_user }}"
-    password: "{{ oracle_pwd | password_hash('sha512') }}"
-    update_password: on_create
+    password: "{{ oracle_os_password | password_hash('sha512', 'oracledglab') }}"
+    update_password: always
   tags: [prep, users]
 
 - name: Hand /opt/oracle (bind mount) and the stage dir to the oracle user
