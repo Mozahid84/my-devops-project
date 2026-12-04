@@ -1,0 +1,14 @@
+---
+# Re-render listener.ora / tnsnames.ora on both hosts and force dynamic
+# registration. Safe on a live pair: the listener is only restarted if
+# listener.ora itself changed. Use after changing the Oracle Net templates.
+- name: Refresh Oracle Net configuration on both hosts
+  hosts: oracle_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run listener tasks
+      include_role:
+        name: oracle_dg
+        tasks_from: listener.yml

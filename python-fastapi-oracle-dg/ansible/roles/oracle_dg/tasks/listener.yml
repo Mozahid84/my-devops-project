@@ -66,3 +66,23 @@
   when: "'STATUS of the LISTENER' not in lsnrctl_status.stdout"
   tags:
     - listener
+
+# Make the instance (re)register its dynamic services (orcl_rw, PDB services,
+# ...) with the local listener now, instead of waiting for LREG's next cycle.
+# Harmless when the instance is down (rc ignored).
+- name: Force dynamic service registration with the listener
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    ALTER SYSTEM REGISTER;
+    EXIT;
+    EOF
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  failed_when: false
+  changed_when: false
+  tags:
+    - listener

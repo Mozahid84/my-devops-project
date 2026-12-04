@@ -30,3 +30,11 @@
     )
     (CONNECT_DATA = (SERVER = DEDICATED)(SERVICE_NAME = {{ rw_service_name }}))
   )
+
+# local_listener alias. dbca sets local_listener=LISTENER_{{ oracle_sid | upper }} and
+# RMAN DUPLICATE ... SPFILE copies that to the standby, so the alias must exist on
+# EVERY host, pointing at that host's OWN listener. dbca only appended it to vm3's
+# file, so vm4 never registered dynamically (found 2026-12-04: orcl_rw unreachable
+# on vm4 after a switchover; only the static _DGMGRL/db_unique_name entries worked).
+LISTENER_{{ oracle_sid | upper }} =
+  (ADDRESS = (PROTOCOL = TCP)(HOST = {{ ansible_host }})(PORT = {{ listener_port }}))
