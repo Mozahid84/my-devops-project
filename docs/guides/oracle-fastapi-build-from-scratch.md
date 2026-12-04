@@ -14,7 +14,8 @@
 > The full pipeline (`prep` → `install` → `standby` → `dataguard`) ran on
 > `devops_VM3`/`devops_VM4` between 2026-11-29 and 2026-12-03. The broker
 > reports `SUCCESS` with zero transport/apply lag. 21 bugs were found and
-> fixed on the way. See [Build journal](#build-journal-chronological-with-commits),
+> fixed on the way. Role transitions (switchover both ways, failover with a
+> split-brain guard, reinstate) were added and tested 2026-12-04. See [Build journal](#build-journal-chronological-with-commits),
 > [Lessons learned](#lessons-learned) and [Open items](#open-items--tracker)
 > at the end for the full history and what's next.
 
@@ -799,7 +800,7 @@ primary, and the broker on either side needs to reach the other for
   shell: |
     {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
     WHENEVER SQLERROR CONTINUE
-    ALTER DATABASE ADD STANDBY LOGFILE GROUP {{ item }} SIZE {{ redo_log_size_mb }}M;
+    ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP {{ item }} SIZE {{ redo_log_size_mb }}M;
     EXIT;
     EOF
   environment:
@@ -1816,6 +1817,23 @@ class AnsibleOracleDeployer:
     def deploy_validate(self, task_id: str) -> None:
         self._run_task(task_id, lambda: self.ansible.run_playbook("validate.yml", extra_vars=self._build_extra_vars()))
 
+    # --- Role transitions (oracle-dataguard-failover-implementation.md) ---
+    # target = the host whose database should END UP primary (switchover /
+    # failover) or be reinstated as a standby (reinstate). Direction-agnostic:
+    # failback is the same call with the other target.
+
+    def deploy_dr_prep(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("dr_prep.yml", extra_vars=self._build_extra_vars()))
+
+    def deploy_switchover(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("switchover.yml", limit=target, extra_vars=self._build_extra_vars()))
+
+    def deploy_failover(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("failover.yml", limit=target, extra_vars=self._build_extra_vars()))
+
+    def deploy_reinstate(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("reinstate.yml", limit=target, extra_vars=self._build_extra_vars()))
+
     def deploy_full_dg(self, task_id: str) -> None:
         self._run_task(task_id, self._run_full_dg_sequence)
 
@@ -2109,6 +2127,81 @@ async def ping_hosts():
     except Exception as e:
         logger.error(f"Error pinging hosts: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to ping hosts: {str(e)}")
+
+
+# ---------------------------------------------------------------------------
+# Role transitions -- see docs/guides/oracle-dataguard-failover-implementation.md
+# `target` is the host that should END UP primary (switchover/failover) or be
+# reinstated (reinstate). All four are host-mutating, so the start_task guard
+# returns 409 while any other mutating task is queued/running.
+# ---------------------------------------------------------------------------
+
+_DG_TARGETS = ("vm3", "vm4")
+
+
+def _start_dr_task(operation: str, *, playbook: str, message: str, minutes: int, target: str = None):
+    if target is not None and target not in _DG_TARGETS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="target must be 'vm3' or 'vm4'")
+    try:
+        task_id = deployer.start_task(operation)
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    return task_id, {
+        "status": "initiated",
+        "task_id": task_id,
+        "message": message,
+        "engine": "ansible",
+        "playbook": playbook,
+        "target": target,
+        "estimated_duration_minutes": minutes,
+    }
+
+
+@router.post("/dr-prep")
+async def deploy_dr_prep(background_tasks: BackgroundTasks):
+    """One-off hardening before role transitions (both hosts, safe to rerun):
+    Flashback Database ON (needed by /reinstate) and standby redo logs recreated as THREAD 1.
+    Briefly pauses redo apply on the standby."""
+    logger.info("Received deployment request - DR prep (flashback + SRLs)")
+    task_id, body = _start_dr_task("dr-prep", playbook="dr_prep.yml",
+                                   message="DR prep started (flashback ON, THREAD 1 standby redo logs)", minutes=3)
+    background_tasks.add_task(deployer.deploy_dr_prep, task_id)
+    return body
+
+
+@router.post("/switchover")
+async def deploy_switchover(background_tasks: BackgroundTasks, target: str):
+    """PLANNED role swap so `target` (vm3 or vm4) becomes primary -- zero data loss.
+    The broker must report the target 'Ready for Switchover: Yes'; the old primary is
+    automatically restarted as the standby. Switch back = same call with the other target."""
+    logger.info(f"Received deployment request - Switchover to {target}")
+    task_id, body = _start_dr_task(f"switchover-{target}", playbook="switchover.yml", target=target,
+                                   message=f"Switchover to {target} started", minutes=5)
+    background_tasks.add_task(deployer.deploy_switchover, task_id, target)
+    return body
+
+
+@router.post("/failover")
+async def deploy_failover(background_tasks: BackgroundTasks, target: str):
+    """FORCED failover so `target` (vm3 or vm4) becomes primary -- only when the current
+    primary is DOWN. Refuses if the partner is still an open primary (split-brain guard).
+    May lose unshipped redo (ASYNC). Afterwards bring the old primary back with /reinstate."""
+    logger.info(f"Received deployment request - Failover to {target}")
+    task_id, body = _start_dr_task(f"failover-{target}", playbook="failover.yml", target=target,
+                                   message=f"Failover to {target} started", minutes=3)
+    background_tasks.add_task(deployer.deploy_failover, task_id, target)
+    return body
+
+
+@router.post("/reinstate")
+async def deploy_reinstate(background_tasks: BackgroundTasks, target: str):
+    """After a failover: start `target`'s old primary MOUNT and REINSTATE it as a standby
+    (needs Flashback Database ON from before the failover -- see /dr-prep)."""
+    logger.info(f"Received deployment request - Reinstate {target}")
+    task_id, body = _start_dr_task(f"reinstate-{target}", playbook="reinstate.yml", target=target,
+                                   message=f"Reinstate of {target} started", minutes=5)
+    background_tasks.add_task(deployer.deploy_reinstate, task_id, target)
+    return body
 ```
 
 Five write endpoints instead of the MSSQL build's three (`install`,
@@ -2656,6 +2749,19 @@ GitLab (source of truth) and GitHub (public mirror). Times are lab-local.
 | 20 | `ALTER SYSTEM SWITCH LOGFILE` on the primary (seq 9) → on VM4 | `MRP0 APPLYING_LOG seq 10`, transport lag and apply lag `+00 00:00:00` | n/a |
 | 21 | SQL Developer 26.2 on the Windows host: wrote `tools/sqldeveloper/dg_connections.json` (3 connections) + `dg_status.sql` (9 queries). Verified with SQL Developer's bundled JRE + `ojdbc11.jar` from the host: all 3 connections OK; all 9 queries OK on primary *and* mounted standby. | standby shows `MANAGED REAL TIME APPLY`, `APPLIED=YES` | `e8675d8` |
 
+### 2026-12-04 (afternoon): role transitions (failover guide implemented)
+
+| # | What | Result / evidence | Commit |
+|---|---|---|---|
+| 22 | Preflight on the live pair: `VALIDATE DATABASE orcl_s` → Ready for Switchover: Yes, but **Flashback Off** on both and **Insufficient SRLs** (SRLs in thread 0, i.e. added without `THREAD 1`). `VALIDATE STATIC CONNECT IDENTIFIER FOR ALL` with SYS → both `_DGMGRL` OK. | design gaps found before writing code | n/a |
+| 23 | Built `dr_prep` / `switchover` / `failover` / `reinstate` task files, single-target playbooks, deployer methods, `POST /deploy/dr-prep`, `/switchover?target=`, `/failover?target=`, `/reinstate?target=`. Failover gained a **split-brain guard**; `primary_db.yml` now adds SRLs with `THREAD 1`. Tests 23 passed. | | `0ca2fcc` |
+| 24 | `/dr-prep` run 1: vm3 done (flashback YES, 4 THREAD 1 SRLs); vm4 failed because an OS-auth broker `EDIT … STATE` on a standby is forwarded to the primary and prints no "Succeeded". Fixed: SYS connect + verify via MRP state. Standby apply was confirmed healthy throughout (APPLY-ON, MRP0 applying). | | `30c40a4` |
+| 25 | `/dr-prep` run 2: vm4 done; vm3 re-ran `FLASHBACK ON` (ORA-38713) because `set_fact` coerced `"YES"` to `True`. Fixed: test the raw output, tolerate ORA-38713, run maintenance only when needed. Run 3: both `changed=0` in 10 s. | idempotent | `e18c3c8`, `66482bc` |
+| 26 | `POST /switchover?target=vm4` | ✅ 160 s, "Switchover succeeded, new primary is orcl_s", broker SUCCESS. `SWITCH LOGFILE` on vm4 → vm3 MRP0 applying seq 15, transport/apply lag 0 | n/a |
+| 27 | `POST /switchover?target=vm3` (failback) | ✅ 270 s (broker took ~60 s WARNING→SUCCESS), original layout restored | n/a |
+| 28 | `POST /failover?target=vm4` with vm3 still primary | ✅ refused in 10 s by the split-brain guard ("partner orcl_p is still reachable as an open primary"), config unchanged | n/a |
+| 29 | Failover guide rewritten from the real code (sections 0 `dr_prep`, 2b `reinstate`, run steps, drill procedure, live results) | | this commit |
+
 ## Current state snapshot (2026-12-04)
 
 | Item | VM3 `devops_VM3` 192.168.70.131 | VM4 `devops_VM4` 192.168.70.132 |
@@ -2668,10 +2774,11 @@ GitLab (source of truth) and GitHub (public mirror). Times are lab-local.
 | Oracle | 19.3.0.0.0 EE (RPM), `ORACLE_HOME=/opt/oracle/product/19c/dbhome_1` (bind mount of `/u01/oracle`) | same |
 | Database | `db_name=orcl`, `db_unique_name=orcl_p`, SID `orcl`, CDB + PDB `orclpdb1`, READ WRITE, ARCHIVELOG, FORCE LOGGING | `orcl_s`, SID `orcl`, MOUNTED, real-time apply (MRP0) |
 | Memory params | `sga_target=1152M`, `pga_aggregate_target=384M` (from `-totalMemory 1536`) | same (inherited via SPFILE) |
-| Redo | 3 × 200 MB online groups + 4 × 200 MB standby redo logs (groups 11–14) | same |
+| Redo | 3 × 200 MB online groups + 4 × 200 MB standby redo logs, **THREAD 1** after `/dr-prep` | same |
 | FRA | `db_recovery_file_dest_size=10G`, 16.1% used | 10G, 13.9% used |
 | DG params | `log_archive_config=DG_CONFIG=(orcl_p,orcl_s)`; `log_archive_dest_2` **set by the broker**: `service="ORCL_S" ASYNC NOAFFIRM … valid_for=(online_logfile,all_roles)`; `fal_server` cleared by the broker; `standby_file_management=AUTO`; `dg_broker_start=TRUE` | `fal_server=ORCL_P`; `log_archive_dest_2` empty (gets set on role change) |
-| Broker | `orcl_dg`, MaxPerformance, **SUCCESS**, Fast-Start Failover disabled | |
+| Broker | `orcl_dg`, MaxPerformance, **SUCCESS**, Fast-Start Failover disabled; switchover tested both ways | |
+| Flashback Database | **ON** (since `/dr-prep`, 2026-12-04) | **ON** |
 | Listener | `LISTENER` on 192.168.70.131:1521; static `orcl_p`, `orcl_p_DGMGRL` | 192.168.70.132:1521; static `orcl_s`, `orcl_s_DGMGRL` |
 | Services | uvicorn :8001 (`setsid nohup .venv/bin/uvicorn …`); Swagger `http://192.168.70.131:8001/api/docs` | n/a |
 | Controller toolchain | Python 3.9.6 venv, ansible-core 2.13.13, ansible.posix 1.6.2, FastAPI 0.109.0 | n/a |
@@ -2761,6 +2868,28 @@ refer to "Bugs fixed" above.
 - Local OS auth is the easy way in on the DB hosts: `sqlplus / as sysdba`,
   `dgmgrl / "show configuration"` (as oracle), no password needed.
 
+### Oracle Data Guard: role transitions (2026-12-04)
+- **Check readiness before designing.** `VALIDATE DATABASE <standby>`
+  reported Flashback Off and Insufficient SRLs, which neither the plan nor
+  the build had caught.
+- **Broker commands that restart instances or change state need SYS +
+  password** (`SWITCHOVER`, `FAILOVER`, `REINSTATE`, `EDIT … STATE`). With
+  OS auth, the static-connect check shows ORA-01017, and an `EDIT … STATE`
+  issued on a standby is forwarded to the primary and completes silently
+  (no "Succeeded" after about 45 s).
+- **Don't trust dgmgrl's exit code.** Check its output ("Switchover
+  succeeded", "Reinstatement … succeeded") or the database state (MRP
+  present/absent, `database_role`).
+- **Real timings on this lab:** switchover ≈ 2.5–4.5 min. The broker needs
+  about 60 s after the switch to go from WARNING to SUCCESS, so poll.
+- **SRLs need `THREAD 1`** explicitly in 19c single-instance. Fixing them
+  on a standby needs apply stopped and `standby_file_management=MANUAL`
+  temporarily.
+- **Flashback must be on before a failover** for `REINSTATE` to work.
+  Enable it while things are healthy.
+- **Guard failover against split-brain**: probe the partner and refuse if
+  it's still an open primary. Switchover is the tool for planned moves.
+
 ### Ansible
 - `include_role`/`include_tasks` + `--tags` is unreliable here, so add
   **dedicated playbooks** for partial runs (`prep.yml`) instead of tag
@@ -2779,6 +2908,11 @@ refer to "Bugs fixed" above.
   idempotency (fix 21).
 - Pin collection versions to what your ansible-core supports
   (`ansible.posix <2.0` for core 2.13).
+- **`set_fact` can turn `"YES"`/`"NO"`/`"true"` strings into booleans.**
+  `my_flashback != 'YES'` was always true. Compare raw output with
+  `search`, or cast deliberately (`| int`, `| bool`).
+- `block:` + `always:` is the way to guarantee a "put it back" step (here:
+  resume redo apply) even when a middle step fails.
 
 ### FastAPI service
 - `subprocess.run` returning normally ≠ success: **check the return code**
@@ -2818,11 +2952,12 @@ refer to "Bugs fixed" above.
 | 2 | Pull MSSQL FastAPI fixes onto VM1 and restart its uvicorn | ☐ open | `c568a42`; VM1 currently off |
 | 3 | Consolidate the pending VMware snapshot on VM3/VM4 | ☐ open | Snapshot Manager → consolidate; not blocking |
 | 4 | Auto-start DB + listener on reboot | ☐ open | systemd unit or `dbstart` with `/etc/oratab` `Y`; standby must `startup mount` |
-| 5 | Switchover/failover endpoints + live drill | ☐ next | per `oracle-dataguard-failover-implementation.md`; broker `SWITCHOVER TO orcl_s` / `FAILOVER TO`; needs FastAPI routes + playbooks |
+| 5 | Switchover/failover endpoints + live drill | ◐ mostly done | endpoints built; **switchover tested both ways**, split-brain guard tested; **forced failover + reinstate drill not yet run** (procedure in the failover guide) |
 | 6 | Teardown / rewind / reset-baseline for the RPM install | ☐ open | `dnf remove oracle-database-ee-19c`, umount `/opt/oracle`, drop the fstab bind line, wipe `/u01/oracle`; keep `/u01/stage/*.rpm` |
 | 7 | Sync-rebuild of the standby | ☐ open | per `oracle-dataguard-sync-rebuild-implementation.md` |
-| 8 | Optional: Flashback Database on both sides | ☐ idea | makes failover reinstate cheap |
+| 8 | Flashback Database on both sides | ✅ done | `/dr-prep` 2026-12-04 |
 | 9 | Optional: Release Update (OPatch + datapatch) | ☐ idea | base 19.3 only today |
 | 10 | Optional: try MaxAvailability (SYNC) | ☐ idea | `dg_protection_mode` var |
 | 11 | Optional: `/validate` via the API for a recorded run | ☐ optional | the same checks already ran inside `/dataguard` |
-| ✔ | VM resize, code, prep, primary, standby, broker, SQL Developer | ✅ done | see the journal above |
+| 12 | SQL Developer DG1 connection: add `UR=A` so it also works while VM3 is a mounted standby (after a switchover/failover) | ☐ small | DG3 already has it |
+| ✔ | VM resize, code, prep, primary, standby, broker, SQL Developer, dr-prep, switchover both ways | ✅ done | see the journal above |
