@@ -143,7 +143,7 @@
       environment: *oracle_env
       register: flashback_on
       failed_when: flashback_on.rc != 0 and 'ORA-38713' not in flashback_on.stdout   # ORA-38713 = already on
-      when: dr_state.stdout is not search('[|]YES\s*$')
+      when: dr_state.stdout is not search('^[^|]*[|]YES[|]')
 
   always:
     - name: Restore standby_file_management=AUTO on the standby
