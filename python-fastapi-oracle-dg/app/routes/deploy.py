@@ -209,3 +209,78 @@ async def ping_hosts():
     except Exception as e:
         logger.error(f"Error pinging hosts: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to ping hosts: {str(e)}")
+
+
+# ---------------------------------------------------------------------------
+# Role transitions -- see docs/guides/oracle-dataguard-failover-implementation.md
+# `target` is the host that should END UP primary (switchover/failover) or be
+# reinstated (reinstate). All four are host-mutating, so the start_task guard
+# returns 409 while any other mutating task is queued/running.
+# ---------------------------------------------------------------------------
+
+_DG_TARGETS = ("vm3", "vm4")
+
+
+def _start_dr_task(operation: str, *, playbook: str, message: str, minutes: int, target: str = None):
+    if target is not None and target not in _DG_TARGETS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="target must be 'vm3' or 'vm4'")
+    try:
+        task_id = deployer.start_task(operation)
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    return task_id, {
+        "status": "initiated",
+        "task_id": task_id,
+        "message": message,
+        "engine": "ansible",
+        "playbook": playbook,
+        "target": target,
+        "estimated_duration_minutes": minutes,
+    }
+
+
+@router.post("/dr-prep")
+async def deploy_dr_prep(background_tasks: BackgroundTasks):
+    """One-off hardening before role transitions (both hosts, safe to rerun):
+    Flashback Database ON (needed by /reinstate) and standby redo logs recreated as THREAD 1.
+    Briefly pauses redo apply on the standby."""
+    logger.info("Received deployment request - DR prep (flashback + SRLs)")
+    task_id, body = _start_dr_task("dr-prep", playbook="dr_prep.yml",
+                                   message="DR prep started (flashback ON, THREAD 1 standby redo logs)", minutes=3)
+    background_tasks.add_task(deployer.deploy_dr_prep, task_id)
+    return body
+
+
+@router.post("/switchover")
+async def deploy_switchover(background_tasks: BackgroundTasks, target: str):
+    """PLANNED role swap so `target` (vm3 or vm4) becomes primary -- zero data loss.
+    The broker must report the target 'Ready for Switchover: Yes'; the old primary is
+    automatically restarted as the standby. Switch back = same call with the other target."""
+    logger.info(f"Received deployment request - Switchover to {target}")
+    task_id, body = _start_dr_task(f"switchover-{target}", playbook="switchover.yml", target=target,
+                                   message=f"Switchover to {target} started", minutes=5)
+    background_tasks.add_task(deployer.deploy_switchover, task_id, target)
+    return body
+
+
+@router.post("/failover")
+async def deploy_failover(background_tasks: BackgroundTasks, target: str):
+    """FORCED failover so `target` (vm3 or vm4) becomes primary -- only when the current
+    primary is DOWN. Refuses if the partner is still an open primary (split-brain guard).
+    May lose unshipped redo (ASYNC). Afterwards bring the old primary back with /reinstate."""
+    logger.info(f"Received deployment request - Failover to {target}")
+    task_id, body = _start_dr_task(f"failover-{target}", playbook="failover.yml", target=target,
+                                   message=f"Failover to {target} started", minutes=3)
+    background_tasks.add_task(deployer.deploy_failover, task_id, target)
+    return body
+
+
+@router.post("/reinstate")
+async def deploy_reinstate(background_tasks: BackgroundTasks, target: str):
+    """After a failover: start `target`'s old primary MOUNT and REINSTATE it as a standby
+    (needs Flashback Database ON from before the failover -- see /dr-prep)."""
+    logger.info(f"Received deployment request - Reinstate {target}")
+    task_id, body = _start_dr_task(f"reinstate-{target}", playbook="reinstate.yml", target=target,
+                                   message=f"Reinstate of {target} started", minutes=5)
+    background_tasks.add_task(deployer.deploy_reinstate, task_id, target)
+    return body

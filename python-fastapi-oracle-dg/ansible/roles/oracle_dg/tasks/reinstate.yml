@@ -1,0 +1,100 @@
+---
+# Bring a database that was failed over FROM back into the configuration as
+# a physical standby. Invoked with --limit <host to reinstate>.
+#
+# Needs Flashback Database ON on that database from BEFORE the failover
+# (dr_prep.yml). Without it REINSTATE fails and the only way back is a fresh
+# RMAN duplicate (standby.yml after wiping the old database).
+#
+# After a failover, the broker blocks the old primary from opening
+# (ORA-16649), so it's started MOUNT here. REINSTATE is issued while
+# connected to the NEW primary (the partner), which owns the configuration.
+
+- name: Compute db_unique_names for this host and its partner
+  set_fact:
+    my_db_unique_name: "{{ (oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+    other_db_unique_name: "{{ (oracle_role == 'primary') | ternary(standby_db_unique_name, primary_db_unique_name) }}"
+  tags: [reinstate]
+
+- name: Check the local instance state
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT 'STATE=' || status FROM v$instance;
+    EXIT;
+    EOF
+  environment: &oracle_env
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  register: instance_state
+  changed_when: false
+  failed_when: false
+  tags: [reinstate]
+
+- name: Start the instance MOUNT if it is down (or only NOMOUNT)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    {% if 'STATE=STARTED' in instance_state.stdout %}
+    ALTER DATABASE MOUNT;
+    {% else %}
+    STARTUP MOUNT;
+    {% endif %}
+    EXIT;
+    EOF
+  environment: *oracle_env
+  when: "'STATE=MOUNTED' not in instance_state.stdout and 'STATE=OPEN' not in instance_state.stdout"
+  tags: [reinstate]
+
+- name: Ask the new primary's broker about this database
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }}
+    "SHOW DATABASE {{ my_db_unique_name }}"
+  environment: *oracle_env
+  register: member_status
+  changed_when: false
+  failed_when: false
+  retries: 6
+  delay: 10
+  until: member_status.stdout is search('Database Status|ORA-16661|ORA-16795')
+  tags: [reinstate]
+
+- name: Reinstate this database as a standby
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }}
+    "REINSTATE DATABASE {{ my_db_unique_name }}"
+  environment: *oracle_env
+  register: reinstate_result
+  failed_when: reinstate_result.stdout is not search('Reinstatement of database .* succeeded')
+  changed_when: true
+  when: member_status.stdout is search('ORA-16661|[Rr]einstate')
+  tags: [reinstate]
+
+- name: Wait for the broker configuration to report SUCCESS
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }}
+    "SHOW CONFIGURATION"
+  environment: *oracle_env
+  register: post_config
+  retries: 30
+  delay: 10
+  until: post_config.stdout is search('Configuration Status:\s+SUCCESS')
+  changed_when: false
+  tags: [reinstate]
+
+- name: Display result
+  debug:
+    msg:
+      - "{{ (reinstate_result.stdout_lines | default(['no reinstatement needed'])) | select('search', 'succeeded|einstat') | list }}"
+      - "{{ post_config.stdout_lines | map('trim') | select | list }}"
+  tags: [reinstate]

@@ -1,0 +1,139 @@
+---
+# Forced Data Guard failover: for when the current primary is GONE.
+# Under MaxPerformance (ASYNC) any redo the old primary hadn't shipped is lost.
+# Invoked with --limit <target>, the surviving standby to promote.
+#
+# Split-brain guard (not in the original plan): if the partner database is
+# still reachable and open READ WRITE as PRIMARY, this refuses. Promoting a
+# standby while the old primary still takes writes gives two primaries.
+# Use /switchover for a planned role change. For a failover DRILL, take the
+# primary down first (e.g. SHUTDOWN ABORT on it).
+#
+# Afterwards the old primary is "reinstate required": bring it back with
+# reinstate.yml (needs Flashback Database ON, see dr_prep.yml).
+
+- name: Compute db_unique_names for this host and its partner
+  set_fact:
+    my_db_unique_name: "{{ (oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+    other_db_unique_name: "{{ (oracle_role == 'primary') | ternary(standby_db_unique_name, primary_db_unique_name) }}"
+  tags: [failover]
+
+- name: Check the local (target) role
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT database_role FROM v$database;
+    EXIT;
+    EOF
+  environment: &oracle_env
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  register: current_role
+  retries: 5
+  delay: 5
+  until: current_role.rc == 0 and ('PRIMARY' in current_role.stdout or 'STANDBY' in current_role.stdout)
+  changed_when: false
+  tags: [failover]
+
+- name: Nothing to do if the target is already primary
+  debug:
+    msg: "{{ my_db_unique_name }} on {{ inventory_hostname }} is already PRIMARY -- no failover needed."
+  when: (current_role.stdout | trim) == 'PRIMARY'
+  tags: [failover]
+
+- name: Stop here when already primary
+  meta: end_host
+  when: (current_role.stdout | trim) == 'PRIMARY'
+
+# -L: try the logon once, never prompt. A down primary gives ORA-01034 /
+# ORA-12514 / ORA-12541 here, which is exactly the "safe to fail over" case.
+- name: Probe the partner database (split-brain guard)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    timeout 30 {{ oracle_home }}/bin/sqlplus -s -L sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT 'PARTNER=' || database_role || '/' || open_mode FROM v$database;
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: partner_probe
+  failed_when: false
+  changed_when: false
+  tags: [failover]
+
+- name: Refuse while the old primary is still up and open
+  fail:
+    msg: >-
+      Refusing FAILOVER TO {{ my_db_unique_name }}: the partner {{ other_db_unique_name }}
+      is still reachable as an open primary ({{ partner_probe.stdout | trim }}).
+      That would create two primaries. Use POST /deploy/switchover for a planned
+      role change. For a failover drill, stop the primary first (on its host, as
+      oracle: sqlplus / as sysdba, SHUTDOWN ABORT) and call /failover again.
+  when: partner_probe.stdout is search('PARTNER=PRIMARY/READ WRITE')
+  tags: [failover]
+
+- name: Show the partner probe result
+  debug:
+    msg: "Partner {{ other_db_unique_name }} probe: {{ (partner_probe.stdout | trim) or (partner_probe.stderr | trim) or 'unreachable' }}"
+  tags: [failover]
+
+- name: Warn that this operation can lose unshipped redo
+  debug:
+    msg: >-
+      Proceeding with FAILOVER TO {{ my_db_unique_name }}. MaxPerformance (ASYNC)
+      transport means redo not yet shipped from {{ other_db_unique_name }} is lost.
+  tags: [failover]
+
+- name: Perform the failover
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ my_db_unique_name | upper }}
+    "FAILOVER TO {{ my_db_unique_name }}"
+  environment: *oracle_env
+  register: failover_result
+  failed_when: "'Failover succeeded' not in failover_result.stdout"
+  changed_when: true
+  tags: [failover]
+
+- name: Wait for the target to report PRIMARY READ WRITE
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT database_role || ' ' || open_mode FROM v$database;
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: post_role
+  retries: 12
+  delay: 10
+  until: post_role.stdout is search('^\s*PRIMARY READ WRITE')
+  changed_when: false
+  tags: [failover]
+
+- name: Broker view after failover (old primary should need reinstatement)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ my_db_unique_name | upper }}
+    "SHOW CONFIGURATION"
+  environment: *oracle_env
+  register: post_config
+  changed_when: false
+  failed_when: false
+  tags: [failover]
+
+- name: Display result
+  debug:
+    msg:
+      - "{{ failover_result.stdout_lines | select('search', 'succeeded|new primary') | list }}"
+      - "{{ my_db_unique_name }} is now {{ post_role.stdout | trim }}"
+      - "{{ post_config.stdout_lines | map('trim') | select | list }}"
+      - "Next: once {{ other_db_unique_name }}'s host is back, POST /deploy/reinstate?target=<its host>"
+  tags: [failover]

@@ -81,7 +81,7 @@
   shell: |
     {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
     WHENEVER SQLERROR CONTINUE
-    ALTER DATABASE ADD STANDBY LOGFILE GROUP {{ item }} SIZE {{ redo_log_size_mb }}M;
+    ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP {{ item }} SIZE {{ redo_log_size_mb }}M;
     EXIT;
     EOF
   environment:

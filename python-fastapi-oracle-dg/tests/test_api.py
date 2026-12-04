@@ -130,3 +130,45 @@ def test_passwords_are_masked_in_run_results(monkeypatch, tmp_path):
 def test_latest_logs_can_read_ansible_log(client):
     assert client.get("/api/v1/logs/latest", params={"source": "nope"}).status_code == 400
     assert client.get("/api/v1/logs/latest", params={"source": "ansible", "lines": 5}).status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/api/v1/deploy/switchover", "/api/v1/deploy/failover", "/api/v1/deploy/reinstate"])
+def test_role_transition_rejects_bad_target(client, path):
+    assert client.post(path, params={"target": "vm1"}).status_code == 400
+
+
+@pytest.mark.parametrize("path,method,playbook", [
+    ("/api/v1/deploy/switchover", "deploy_switchover", "switchover.yml"),
+    ("/api/v1/deploy/failover", "deploy_failover", "failover.yml"),
+    ("/api/v1/deploy/reinstate", "deploy_reinstate", "reinstate.yml"),
+])
+def test_role_transition_runs_playbook_limited_to_target(client, monkeypatch, path, method, playbook):
+    """Each transition must run its playbook with --limit <target>, never against both hosts."""
+    from app.routes import deploy as deploy_routes
+
+    calls = []
+    monkeypatch.setattr(deploy_routes.deployer, "_history", [])
+    monkeypatch.setattr(deploy_routes.deployer.ansible, "run_playbook",
+                        lambda name, **kw: calls.append((name, kw.get("limit"))) or {"success": True, "playbook": name})
+    response = client.post(path, params={"target": "vm4"})
+    assert response.status_code == 200 and response.json()["playbook"] == playbook
+    assert calls == [(playbook, "vm4")]
+    assert deploy_routes.deployer.get_history()[0]["status"] == "success"
+
+
+def test_transition_refused_while_another_task_runs(client, monkeypatch):
+    from app.routes import deploy as deploy_routes
+
+    monkeypatch.setattr(deploy_routes.deployer, "_history", [])
+    deploy_routes.deployer.start_task("dr-prep")          # stays queued
+    assert client.post("/api/v1/deploy/switchover", params={"target": "vm4"}).status_code == 409
+
+
+def test_dr_playbooks_exist_and_require_single_target():
+    from pathlib import Path
+
+    for name in ("switchover", "failover", "reinstate"):
+        text = Path(f"ansible/playbooks/{name}.yml").read_text()
+        assert "ansible_play_hosts_all | length == 1" in text
+        assert Path(f"ansible/roles/oracle_dg/tasks/{name}.yml").exists()
+    assert Path("ansible/playbooks/dr_prep.yml").exists()

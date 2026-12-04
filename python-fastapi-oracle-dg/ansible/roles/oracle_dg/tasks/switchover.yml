@@ -1,0 +1,121 @@
+---
+# Planned Data Guard switchover: zero data loss. The broker must report the
+# target "Ready for Switchover: Yes" first. Invoked with --limit <target>,
+# the host whose database should END UP primary.
+#
+# oracle_role (inventory) only says which db_unique_name a host OWNS
+# (vm3 -> orcl_p, vm4 -> orcl_s, fixed at creation). Every role decision
+# comes from a live query, never from that label.
+#
+# The broker connection uses SYS + password, not OS auth ("/"): during a
+# switchover the broker restarts the old primary through its static
+# _DGMGRL listener service, which needs real credentials (VALIDATE showed
+# ORA-01017 for that check under OS auth).
+
+- name: Compute db_unique_names for this host and its partner
+  set_fact:
+    my_db_unique_name: "{{ (oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+    other_db_unique_name: "{{ (oracle_role == 'primary') | ternary(standby_db_unique_name, primary_db_unique_name) }}"
+  tags: [switchover]
+
+- name: Verify the local instance answers
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT database_role FROM v$database;
+    EXIT;
+    EOF
+  environment: &oracle_env
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  register: current_role
+  retries: 5
+  delay: 5
+  until: current_role.rc == 0 and ('PRIMARY' in current_role.stdout or 'STANDBY' in current_role.stdout)
+  changed_when: false
+  tags: [switchover]
+
+- name: Nothing to do if the target is already primary
+  debug:
+    msg: "{{ my_db_unique_name }} on {{ inventory_hostname }} is already PRIMARY -- no switchover needed."
+  when: (current_role.stdout | trim) == 'PRIMARY'
+  tags: [switchover]
+
+- name: Stop here when already primary
+  meta: end_host
+  when: (current_role.stdout | trim) == 'PRIMARY'
+
+- name: Validate switchover readiness via the broker
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ my_db_unique_name | upper }}
+    "VALIDATE DATABASE {{ my_db_unique_name }}"
+  environment: *oracle_env
+  register: validate_check
+  changed_when: false
+  tags: [switchover]
+
+- name: Refuse unless the broker says the target is ready
+  fail:
+    msg: >-
+      Refusing switchover: VALIDATE DATABASE {{ my_db_unique_name }} did not report
+      "Ready for Switchover: Yes". Broker output: {{ validate_check.stdout }}
+  when: validate_check.stdout is not search('Ready for Switchover:\s+Yes')
+  tags: [switchover]
+
+- name: Perform the switchover (broker restarts both databases)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ my_db_unique_name | upper }}
+    "SWITCHOVER TO {{ my_db_unique_name }}"
+  environment: *oracle_env
+  register: switchover_result
+  failed_when: "'Switchover succeeded' not in switchover_result.stdout"
+  changed_when: true
+  tags: [switchover]
+
+- name: Wait for the target to report PRIMARY
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT database_role || ' ' || open_mode FROM v$database;
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: post_role
+  retries: 12
+  delay: 10
+  until: post_role.stdout is search('^\s*PRIMARY READ WRITE')
+  changed_when: false
+  tags: [switchover]
+
+# Right after the switch the broker can briefly show WARNING (e.g. the new
+# standby still starting apply), so poll for SUCCESS instead of checking once.
+- name: Wait for the broker configuration to report SUCCESS
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ my_db_unique_name | upper }}
+    "SHOW CONFIGURATION"
+  environment: *oracle_env
+  register: post_config
+  retries: 30
+  delay: 10
+  until: post_config.stdout is search('Configuration Status:\s+SUCCESS')
+  changed_when: false
+  tags: [switchover]
+
+- name: Display result
+  debug:
+    msg:
+      - "{{ switchover_result.stdout_lines | select('search', 'succeeded|new primary') | list }}"
+      - "{{ my_db_unique_name }} is now {{ post_role.stdout | trim }}; {{ other_db_unique_name }} is the standby"
+      - "{{ post_config.stdout_lines | map('trim') | select | list }}"
+  tags: [switchover]

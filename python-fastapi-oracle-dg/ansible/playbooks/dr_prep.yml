@@ -1,0 +1,12 @@
+---
+# Runs on both hosts.
+- name: Prepare both databases for role transitions (flashback ON, THREAD 1 standby redo logs)
+  hosts: oracle_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run dr_prep tasks
+      include_role:
+        name: oracle_dg
+        tasks_from: dr_prep.yml

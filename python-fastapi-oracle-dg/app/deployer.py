@@ -131,6 +131,23 @@ class AnsibleOracleDeployer:
     def deploy_validate(self, task_id: str) -> None:
         self._run_task(task_id, lambda: self.ansible.run_playbook("validate.yml", extra_vars=self._build_extra_vars()))
 
+    # --- Role transitions (oracle-dataguard-failover-implementation.md) ---
+    # target = the host whose database should END UP primary (switchover /
+    # failover) or be reinstated as a standby (reinstate). Direction-agnostic:
+    # failback is the same call with the other target.
+
+    def deploy_dr_prep(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("dr_prep.yml", extra_vars=self._build_extra_vars()))
+
+    def deploy_switchover(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("switchover.yml", limit=target, extra_vars=self._build_extra_vars()))
+
+    def deploy_failover(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("failover.yml", limit=target, extra_vars=self._build_extra_vars()))
+
+    def deploy_reinstate(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("reinstate.yml", limit=target, extra_vars=self._build_extra_vars()))
+
     def deploy_full_dg(self, task_id: str) -> None:
         self._run_task(task_id, self._run_full_dg_sequence)
 

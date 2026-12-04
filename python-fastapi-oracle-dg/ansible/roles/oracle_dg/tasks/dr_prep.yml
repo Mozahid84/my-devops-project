@@ -1,0 +1,152 @@
+---
+# One-off hardening before role transitions. Runs on BOTH hosts, safe to rerun.
+#
+# 1. Standby redo logs (SRLs) as THREAD 1. The build originally added SRLs
+#    without a THREAD clause, so they sat in thread 0 and the 19c broker's
+#    VALIDATE DATABASE reported "Insufficient SRLs" for both directions
+#    (seen live 2026-12-04). Unassigned thread-0 SRLs are dropped and
+#    re-added as THREAD 1 until there are standby_redo_log_count of them.
+# 2. Flashback Database ON. Without it, a primary that was failed over FROM
+#    can't be REINSTATEd and needs a full re-duplication (standby.yml).
+#
+# On the standby both changes need redo apply stopped (and
+# standby_file_management=MANUAL for the SRL DDL), so apply is paused via the
+# broker and always restored, even if a step fails.
+
+- name: Compute this host's db_unique_name
+  set_fact:
+    my_db_unique_name: "{{ (oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+  tags: [dr_prep]
+
+- name: Read this database's live role and flashback status
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT database_role || '|' || flashback_on FROM v$database;
+    EXIT;
+    EOF
+  environment: &oracle_env
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  register: dr_state
+  changed_when: false
+  failed_when: "'|' not in dr_state.stdout"
+  tags: [dr_prep]
+
+- name: Record live role and flashback status
+  set_fact:
+    my_live_role: "{{ (dr_state.stdout | trim).split('|')[0] }}"
+    my_flashback: "{{ (dr_state.stdout | trim).split('|')[1] }}"
+  tags: [dr_prep]
+
+- name: SRL + flashback maintenance (apply paused on the standby)
+  block:
+    - name: Pause redo apply on the standby (broker APPLY-OFF)
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: >-
+        {{ oracle_home }}/bin/dgmgrl -silent /
+        "EDIT DATABASE {{ my_db_unique_name }} SET STATE='APPLY-OFF'"
+      environment: *oracle_env
+      register: apply_off
+      failed_when: "'Succeeded' not in apply_off.stdout"
+      when: my_live_role == 'PHYSICAL STANDBY'
+
+    - name: Recreate unassigned thread-0 standby redo logs as THREAD 1
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: |
+        {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+        WHENEVER SQLERROR EXIT FAILURE
+        SET SERVEROUTPUT ON FEEDBACK OFF
+        {% if my_live_role == 'PHYSICAL STANDBY' %}
+        ALTER SYSTEM SET standby_file_management=MANUAL SCOPE=MEMORY;
+        {% endif %}
+        DECLARE
+          want    CONSTANT PLS_INTEGER := {{ standby_redo_log_count }};
+          have    PLS_INTEGER;
+          nextg   PLS_INTEGER;
+          changed BOOLEAN := FALSE;
+        BEGIN
+          FOR r IN (SELECT group# FROM v$standby_log WHERE thread# = 0 AND status = 'UNASSIGNED') LOOP
+            EXECUTE IMMEDIATE 'ALTER DATABASE DROP STANDBY LOGFILE GROUP ' || r.group#;
+            changed := TRUE;
+          END LOOP;
+          SELECT COUNT(*) INTO have FROM v$standby_log WHERE thread# = 1;
+          SELECT GREATEST(NVL(MAX(g), 0), 10) INTO nextg
+            FROM (SELECT group# g FROM v$standby_log UNION ALL SELECT group# FROM v$log);
+          WHILE have < want LOOP
+            nextg := nextg + 1;
+            EXECUTE IMMEDIATE 'ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP ' || nextg
+                              || ' SIZE {{ redo_log_size_mb }}M';
+            have := have + 1;
+            changed := TRUE;
+          END LOOP;
+          DBMS_OUTPUT.PUT_LINE(CASE WHEN changed THEN 'SRL_CHANGED' ELSE 'SRL_OK' END || ' thread1_srls=' || have);
+        END;
+        /
+        EXIT;
+        EOF
+      environment: *oracle_env
+      register: srl_fix
+      changed_when: "'SRL_CHANGED' in srl_fix.stdout"
+
+    - name: Enable Flashback Database
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: |
+        {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+        WHENEVER SQLERROR EXIT FAILURE
+        ALTER DATABASE FLASHBACK ON;
+        EXIT;
+        EOF
+      environment: *oracle_env
+      when: my_flashback != 'YES'
+
+  always:
+    - name: Restore standby_file_management=AUTO on the standby
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: |
+        {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+        ALTER SYSTEM SET standby_file_management=AUTO SCOPE=MEMORY;
+        EXIT;
+        EOF
+      environment: *oracle_env
+      changed_when: false
+      when: my_live_role == 'PHYSICAL STANDBY'
+
+    - name: Resume redo apply on the standby (broker APPLY-ON)
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: >-
+        {{ oracle_home }}/bin/dgmgrl -silent /
+        "EDIT DATABASE {{ my_db_unique_name }} SET STATE='APPLY-ON'"
+      environment: *oracle_env
+      register: apply_on
+      failed_when: "'Succeeded' not in apply_on.stdout"
+      when: my_live_role == 'PHYSICAL STANDBY'
+  tags: [dr_prep]
+
+- name: Show the result
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT 'flashback_on=' || flashback_on FROM v$database;
+    SELECT 'srls thread ' || thread# || ': ' || COUNT(*) FROM v$standby_log GROUP BY thread#;
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: dr_result
+  changed_when: false
+  tags: [dr_prep]
+
+- name: Display DR prep result
+  debug:
+    msg: "{{ my_db_unique_name }} ({{ my_live_role }}): {{ dr_result.stdout_lines | map('trim') | select | list }} | {{ srl_fix.stdout | default('') | trim }}"
+  tags: [dr_prep]
