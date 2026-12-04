@@ -1,6 +1,7 @@
 -- Data Guard status worksheet for SQL Developer (or sqlplus).
--- Run it with F5 ("Run Script") on EACH connection:
---   DG1 (VM3 primary) and DG3 (VM4 standby).
+-- Run it with F5 ("Run Script") on BOTH sides:
+--   DG1 (follows the primary) and the standby's host connection
+--   (DG4 while VM3 is primary, DG3 after a switchover to VM4).
 -- Only v$ views are used, so it also works against the MOUNTED standby,
 -- where dictionary views (dba_*) give ORA-01219.
 
@@ -53,5 +54,5 @@ SELECT * FROM (
 
 -- Try it: on the PRIMARY (DG1) run
 --   ALTER SYSTEM SWITCH LOGFILE;
--- then rerun sections 5-7 on the STANDBY (DG3): a new sequence# appears and
+-- then rerun sections 5-7 on the STANDBY's host connection: a new sequence# appears and
 -- APPLIED turns YES within seconds; apply/transport lag stay near 0.

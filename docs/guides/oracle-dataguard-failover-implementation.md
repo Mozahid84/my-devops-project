@@ -341,6 +341,12 @@ builds don't need the SRL part.
   debug:
     msg: "{{ my_db_unique_name }} ({{ my_live_role }}): {{ dr_result.stdout_lines | map('trim') | select | list }} | {{ srl_fix.stdout | default('') | trim }}"
   tags: [dr_prep]
+
+# Role-based services orcl_rw / orclpdb1_rw that run only on the current
+# primary, so SQL Developer / clients follow switchovers and failovers.
+- name: Role-based read-write services
+  include_tasks: rw_service.yml
+  tags: [dr_prep, rw_service]
 ```
 
 Two live lessons are baked into it:
@@ -776,6 +782,140 @@ physical standby, and waits for `SUCCESS`.
 Playbooks `dr_prep.yml` (both hosts) and `reinstate.yml` (single-target
 assert, like switchover/failover) follow the same shape as 3 and 4 below.
 
+### 2c. New role task: `ansible/roles/oracle_dg/tasks/rw_service.yml` (added for SQL Developer / clients)
+
+Included at the end of `dr_prep.yml`. It creates **role-based services**
+`orcl_rw` (CDB) and `orclpdb1_rw` (PDB) that run only on the current primary,
+so one connect string listing both hosts always reaches the primary. See
+"SQL Developer during a switchover/failover" below. It depends on dynamic
+listener registration working on **both** hosts, which needed the
+`LISTENER_ORCL` template fix (see Live results).
+
+```yaml
+---
+# Role-based "read-write" services that follow the primary.
+#   {{ rw_service_name }}      in CDB$ROOT  (e.g. orcl_rw)
+#   {{ pdb_rw_service_name }}  in the PDB   (e.g. orclpdb1_rw)
+# They run ONLY on whichever database is currently PRIMARY, so a client
+# connect string that lists BOTH hosts (FAILOVER=on) always lands on the
+# primary, before and after a switchover or failover. No static listener
+# entries for these names: if the standby's listener statically knew them,
+# connections could land on the mounted standby.
+#
+# Runs only where the live role is PRIMARY. The services, triggers and
+# PDB saved state are dictionary objects, so redo carries them to the standby
+# and they're already there when it becomes primary.
+
+- name: Read the live role
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT 'ROLE=' || database_role FROM v$database;
+    EXIT;
+    EOF
+  environment: &oracle_env
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  register: rw_role
+  changed_when: false
+  tags: [rw_service]
+
+- name: Create the role-based services, triggers and PDB saved state (primary only)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    WHENEVER SQLERROR EXIT FAILURE
+    SET SERVEROUTPUT ON FEEDBACK OFF
+    -- CDB root service (ORA-44303 = already exists)
+    BEGIN
+      DBMS_SERVICE.CREATE_SERVICE(service_name => '{{ rw_service_name }}', network_name => '{{ rw_service_name }}');
+      DBMS_OUTPUT.PUT_LINE('RW_CHANGED created {{ rw_service_name }}');
+    EXCEPTION WHEN OTHERS THEN IF SQLCODE != -44303 THEN RAISE; END IF;
+    END;
+    /
+    -- Start/stop by role, on open and on every role change. On a new primary
+    -- also open the PDBs (their own startup trigger then starts the PDB service).
+    CREATE OR REPLACE TRIGGER sys.dg_rw_service_startup AFTER STARTUP ON DATABASE
+    BEGIN
+      IF SYS_CONTEXT('USERENV', 'DATABASE_ROLE') = 'PRIMARY' THEN
+        DBMS_SERVICE.START_SERVICE('{{ rw_service_name }}');
+      END IF;
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+    /
+    CREATE OR REPLACE TRIGGER sys.dg_rw_service_rolechange AFTER DB_ROLE_CHANGE ON DATABASE
+    BEGIN
+      IF SYS_CONTEXT('USERENV', 'DATABASE_ROLE') = 'PRIMARY' THEN
+        BEGIN EXECUTE IMMEDIATE 'ALTER PLUGGABLE DATABASE ALL OPEN'; EXCEPTION WHEN OTHERS THEN NULL; END;
+        DBMS_SERVICE.START_SERVICE('{{ rw_service_name }}');
+      ELSE
+        DBMS_SERVICE.STOP_SERVICE('{{ rw_service_name }}');
+      END IF;
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+    /
+    -- Start it now (ORA-44305 = already running)
+    BEGIN DBMS_SERVICE.START_SERVICE('{{ rw_service_name }}');
+    EXCEPTION WHEN OTHERS THEN IF SQLCODE != -44305 THEN RAISE; END IF;
+    END;
+    /
+    -- PDB service + PDB-level startup trigger
+    ALTER SESSION SET CONTAINER = {{ oracle_pdb_name }};
+    BEGIN
+      DBMS_SERVICE.CREATE_SERVICE(service_name => '{{ pdb_rw_service_name }}', network_name => '{{ pdb_rw_service_name }}');
+      DBMS_OUTPUT.PUT_LINE('RW_CHANGED created {{ pdb_rw_service_name }}');
+    EXCEPTION WHEN OTHERS THEN IF SQLCODE != -44303 THEN RAISE; END IF;
+    END;
+    /
+    CREATE OR REPLACE TRIGGER sys.dg_rw_service_pdb_startup AFTER STARTUP ON DATABASE
+    BEGIN
+      IF SYS_CONTEXT('USERENV', 'DATABASE_ROLE') = 'PRIMARY' THEN
+        DBMS_SERVICE.START_SERVICE('{{ pdb_rw_service_name }}');
+      END IF;
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+    /
+    BEGIN DBMS_SERVICE.START_SERVICE('{{ pdb_rw_service_name }}');
+    EXCEPTION WHEN OTHERS THEN IF SQLCODE != -44305 THEN RAISE; END IF;
+    END;
+    /
+    ALTER SESSION SET CONTAINER = CDB$ROOT;
+    -- reopen the PDB automatically after any restart (saved state replicates too)
+    ALTER PLUGGABLE DATABASE {{ oracle_pdb_name }} SAVE STATE;
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: rw_setup
+  changed_when: "'RW_CHANGED' in rw_setup.stdout"
+  when: "'ROLE=PRIMARY' in rw_role.stdout"
+  tags: [rw_service]
+
+- name: Show which services the primary now offers
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF LINESIZE 300
+    SELECT 'active services: ' || LISTAGG(name || '(con ' || con_id || ')', ',') WITHIN GROUP (ORDER BY name)
+    FROM v$active_services WHERE name IN ('{{ rw_service_name }}', '{{ pdb_rw_service_name }}');
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: rw_services
+  changed_when: false
+  when: "'ROLE=PRIMARY' in rw_role.stdout"
+  tags: [rw_service]
+
+- name: Display role-based services
+  debug:
+    msg: "{{ inventory_hostname }} {{ (rw_role.stdout | trim) }}: {{ (rw_services.stdout | default('standby -- services not started here (by design)')) | trim }}"
+  tags: [rw_service]
+```
+
 ### 3. New playbook: `ansible/playbooks/switchover.yml`
 
 ```yaml
@@ -1013,6 +1153,42 @@ aborted is lost. That's the point of the drill.
    `/deploy/failover`** `target=vm4`, then **POST `/deploy/reinstate`**
    `target=vm3`, then **switchover** `target=vm3`.
 
+## Logs to watch during a role transition
+
+Open these **before** clicking. The full reference (every log on VM3 and
+VM4, with purpose) is in
+[`oracle-fastapi-build-from-scratch.md` → Log files](oracle-fastapi-build-from-scratch.md#log-files-where-how-to-view-and-what-for).
+
+| Where | Command (as `devops`) | What you'll see during a switchover / failover / reinstate |
+|---|---|---|
+| VM3 | `tail -F ~/devops/my-devops-project/python-fastapi-oracle-dg/logs/ansible.log` | The playbook's tasks: VALIDATE → SWITCHOVER (one long task, output at the end) → wait PRIMARY → wait SUCCESS (retries) |
+| VM3 | `sudo tail -F /opt/oracle/diag/rdbms/orcl_p/orcl/trace/drcorcl.log` | Broker steps on `orcl_p`: "Switchover to … in progress", conversion to standby/primary, restart, health checks |
+| VM4 | `sudo tail -F /opt/oracle/diag/rdbms/orcl_s/orcl/trace/drcorcl.log` | The other half of the same broker operation |
+| VM3 | `sudo tail -F /opt/oracle/diag/rdbms/orcl_p/orcl/trace/alert_orcl.log` | `ALTER DATABASE COMMIT TO SWITCHOVER`, "End-Of-REDO", shutdown/restart, `MRP0` starting (when becoming standby) or "Opening database" / PDB open (when becoming primary), `dg_rw_service` effects (services) |
+| VM4 | `sudo tail -F /opt/oracle/diag/rdbms/orcl_s/orcl/trace/alert_orcl.log` | Mirror image of the above; for a **failover**: "Terminal Recovery", "Failover succeeded"; for **reinstate**: "FLASHBACK DATABASE TO SCN", "Convert to physical standby" (on the old primary) |
+| both | `sudo -iu oracle lsnrctl status \| grep -E "^Service\|READY"` | After the switch, `orcl_rw`/`orclpdb1_rw` READY only on the new primary (allow up to about 1 minute) |
+| VM3 | `tail -F …/python-fastapi-oracle-dg/logs/app.log` | `Task … (switchover-vm4) running` → `succeeded` / `failed -- <reason>` |
+
+## SQL Developer during a switchover/failover
+
+`tools/sqldeveloper/dg_connections.json` (re-import it; see the build
+guide's SQL Developer section):
+- **DG1 / DG2** (`orcl_rw` / `orclpdb1_rw`, both hosts, `FAILOVER=on`):
+  **follow the primary.** Verified 2026-12-04:
+  - VM3 primary → `orcl_p … devops_VM3`
+  - after `switchover?target=vm4` → `orcl_s PRIMARY … devops_VM4`
+  - after switching back → `orcl_p … devops_VM3`
+
+  The connection strings never change.
+- **DG3 / DG4**: VM3 / VM4 by host, `UR=A`, so they work whether that
+  database is primary or mounted standby.
+- **During the switch**, open DG1/DG2 sessions are disconnected; reconnect
+  after the API reports success. For up to about 1 minute after a role
+  change, DG1/DG2 can get ORA-12514 while the new primary registers its
+  services. A mounted standby only answers `v$` views.
+- `dg_status.sql`: F5 on DG1 (the primary) and on the standby's host
+  connection (DG4 while VM3 is primary, DG3 after a switchover).
+
 ## Verification
 
 ```bash
@@ -1022,11 +1198,7 @@ dgmgrl / "validate database orcl_s"     # or orcl_p, whichever is the standby
 sqlplus / as sysdba
 SELECT db_unique_name, database_role, open_mode, flashback_on FROM v$database;
 ```
-In SQL Developer, run `tools/sqldeveloper/dg_status.sql` on DG1 and DG3. The
-connections point at hosts, not roles, so after a switchover DG3 (VM4) is
-the primary and DG1 (VM3) is the mounted standby. DG3's connect string has
-`UR=A`, so it works in either role; DG1 needs `UR=A` added while VM3 is a
-mounted standby.
+SQL Developer: see "SQL Developer during a switchover/failover" above.
 
 ## Live results and lessons (2026-12-04)
 
@@ -1040,6 +1212,10 @@ mounted standby.
 | `/switchover?target=vm4` | ✅ 160 s: "Switchover succeeded, new primary is orcl_s"; then `SWITCH LOGFILE` on vm4 → vm3 MRP0 applying seq 15, lag 0 |
 | `/switchover?target=vm3` | ✅ 270 s, of which ~60 s was the broker settling WARNING→SUCCESS (hence the 30×10 s poll) |
 | `/failover?target=vm4` with vm3 up | ✅ refused in 10 s (split-brain guard), config unchanged |
+| `/dr-prep` with `rw_service` | ✅ `orcl_rw(con 1)`, `orclpdb1_rw(con 3)` active on vm3 only |
+| SQL Developer connections after `switchover?target=vm4` | ❌ DG1/DG2 ORA-12514 on vm4. VM4 had **never registered dynamically** (`local_listener=LISTENER_ORCL` didn't resolve there). Fixed: alias in `tnsnames.ora` on every host + re-set `local_listener` + `ALTER SYSTEM REGISTER` (`network.yml`) |
+| …after the fix (vm4 primary) | ✅ DG1/DG2 → `orcl_s PRIMARY devops_VM4`; DG3/DG4 OK |
+| `/switchover?target=vm3` after the listener fix | ✅ **70 s** (was 270 s); DG1/DG2 → `orcl_p devops_VM3` |
 | Forced failover + reinstate drill | ⏳ ready, not yet run |
 
 Lessons:
@@ -1054,6 +1230,11 @@ Lessons:
   reports Insufficient SRLs.
 - **Turn on Flashback before you need it.** Reinstatement after a failover
   depends on flashback logs from before the failover.
+- **Dynamic registration must work on both hosts**, or role-based services
+  (and anything else non-static) vanish after a switchover.
+  `lsnrctl status` should show `READY` entries on the standby's host too.
+  The broker's slow WARNING→SUCCESS settle (about 60 s) mostly went away
+  once VM4 registered properly (switchover 270 s → 70 s).
 - `set_fact` can coerce `"YES"`/`"NO"`/`"true"` strings to booleans. Compare
   against raw output or cast deliberately.
 

@@ -224,6 +224,8 @@ db_total_memory_mb: 1536                        # SGA+PGA; minimum-resource lab 
 standby_redo_log_count: 4                       # primary's own log count + 1, standard DG sizing rule
 
 dg_config_name: "orcl_dg"
+rw_service_name: "{{ db_name }}_rw"                 # CDB service that runs only on the current primary (rw_service.yml)
+pdb_rw_service_name: "{{ oracle_pdb_name }}_rw"     # same, inside the PDB
 dg_protection_mode: "MaxPerformance"            # async, no dedicated network -- see design doc
 local_cert_relay_dir: "./backups/oracle_dg_relay"   # password file + tnsnames relay, same pattern as MSSQL AG certs
 
@@ -614,6 +616,27 @@ set in inventory (`orcl_p` on vm3, `orcl_s` on vm4), not the shared `db_name`.
       (UR = A)
     )
   )
+
+# Follows the primary: lists both hosts, but the {{ rw_service_name }} service only
+# runs on whichever database is currently PRIMARY (rw_service.yml).
+{{ rw_service_name | upper }} =
+  (DESCRIPTION =
+    (CONNECT_TIMEOUT = 5)(TRANSPORT_CONNECT_TIMEOUT = 3)(RETRY_COUNT = 2)
+    (FAILOVER = on)
+    (ADDRESS_LIST =
+      (ADDRESS = (PROTOCOL = TCP)(HOST = {{ hostvars['vm3'].ansible_host }})(PORT = {{ listener_port }}))
+      (ADDRESS = (PROTOCOL = TCP)(HOST = {{ hostvars['vm4'].ansible_host }})(PORT = {{ listener_port }}))
+    )
+    (CONNECT_DATA = (SERVER = DEDICATED)(SERVICE_NAME = {{ rw_service_name }}))
+  )
+
+# local_listener alias. dbca sets local_listener=LISTENER_{{ oracle_sid | upper }} and
+# RMAN DUPLICATE ... SPFILE copies that to the standby, so the alias must exist on
+# EVERY host, pointing at that host's OWN listener. dbca only appended it to vm3's
+# file, so vm4 never registered dynamically (found 2026-12-04: orcl_rw unreachable
+# on vm4 after a switchover; only the static _DGMGRL/db_unique_name entries worked).
+LISTENER_{{ oracle_sid | upper }} =
+  (ADDRESS = (PROTOCOL = TCP)(HOST = {{ ansible_host }})(PORT = {{ listener_port }}))
 ```
 
 `(UR = A)` ("unrestricted") lets the broker and redo transport connect
@@ -693,6 +716,29 @@ primary, and the broker on either side needs to reach the other for
     ORACLE_HOME: "{{ oracle_home }}"
     ORACLE_BASE: "{{ oracle_base }}"
   when: "'STATUS of the LISTENER' not in lsnrctl_status.stdout"
+  tags:
+    - listener
+
+# Make the instance (re)register its dynamic services (orcl_rw, PDB services,
+# ...) with the local listener now. Re-setting local_listener to the same alias
+# forces the instance to re-resolve it: a running instance keeps a failed
+# lookup until then (vm4 only registered after this, 2026-12-04).
+# Harmless when the instance is down (rc ignored).
+- name: Force dynamic service registration with the listener
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    ALTER SYSTEM SET local_listener='LISTENER_{{ oracle_sid | upper }}' SCOPE=MEMORY;
+    ALTER SYSTEM REGISTER;
+    EXIT;
+    EOF
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  failed_when: false
+  changed_when: false
   tags:
     - listener
 ```
@@ -2535,70 +2581,146 @@ curl -X POST http://localhost:8001/api/v1/deploy/full-dg           # rebuild fro
   the standby, and
   `dgmgrl sys/'<ORACLE_PWD>'@ORCL_P "SHOW CONFIGURATION"`.
 
-### Log files to tail
+### Log files: where, how to view, and what for
 
-| What | Host | Path / command |
-|---|---|---|
-| Every playbook run, live | VM3 | `tail -f ~/devops/my-devops-project/python-fastapi-oracle-dg/logs/ansible.log` (or Swagger `GET /logs/latest?source=ansible`) |
-| API events (task running/succeeded/failed) | VM3 | `.../python-fastapi-oracle-dg/logs/app.log` (or `GET /logs/latest`) |
-| uvicorn itself | VM3 | `.../python-fastapi-oracle-dg/logs/uvicorn.out` |
-| **Primary DB alert log** | VM3 | `sudo tail -f /opt/oracle/diag/rdbms/orcl_p/orcl/trace/alert_orcl.log` |
-| **Standby DB alert log** | VM4 | `sudo tail -f /opt/oracle/diag/rdbms/orcl_s/orcl/trace/alert_orcl.log` |
-| Listener | VM3 / VM4 | `sudo tail -f /opt/oracle/diag/tnslsnr/devops_VM3/listener/trace/listener.log` (VM4: `devops_VM4`) |
-| dbca (primary creation) | VM3 | `sudo tail -f /opt/oracle/cfgtoollogs/dbca/orcl_p/orcl_p.log` |
-| Broker (after `dataguard.yml`) | both | `sudo tail -f /opt/oracle/diag/rdbms/orcl_p/orcl/trace/drcorcl.log` (VM4: `orcl_s`) |
+All paths were verified on the live VMs on 2026-12-04. Oracle paths follow
+the `db_unique_name`: **`orcl_p` on VM3** and **`orcl_s` on VM4**, whichever
+role each one currently has. Log in as `devops` (`ssh devops@192.168.70.131`
+or `.132`). Oracle-owned files need `sudo`. `-F` (not `-f`) keeps following
+when a log rotates.
 
-**During the RMAN duplicate (`standby.yml`), `ansible.log` stays on the
-`Run RMAN duplication` task until RMAN finishes.** Ansible's `shell`
-captures RMAN's output and only writes it out at the end. Watch it live from
-the database side instead: the standby alert log on VM4 (restores, then
-`MRP`/redo apply), the primary alert log on VM3 (archive log switches for the
-copy), or the copy progress on the primary:
-```sql
--- on VM3: sudo -iu oracle; sqlplus / as sysdba
-SELECT sid, opname, ROUND(sofar/totalwork*100,1) pct, time_remaining secs_left
-FROM v$session_longops WHERE totalwork > 0 AND sofar < totalwork;
+#### On VM3 (`devops_VM3`, 192.168.70.131): controller + `orcl_p`
+
+`APP=~/devops/my-devops-project/python-fastapi-oracle-dg`
+
+| Log | Path | View it | What it's for |
+|---|---|---|---|
+| **Ansible run log** | `$APP/logs/ansible.log` | `tail -F $APP/logs/ansible.log` · Swagger `GET /logs/latest?source=ansible` | Every playbook run, for **both** hosts (VM3 is the controller): which `TASK [...]` is running, `fatal:` errors, `PLAY RECAP`. Survives API restarts. A `shell` task's output (RMAN, dgmgrl, dbca) appears only **when the task finishes**. Contains the SYS password in clear text (local file only). |
+| API events | `$APP/logs/app.log` | `tail -F $APP/logs/app.log` · Swagger `GET /logs/latest` | FastAPI side: requests received, `Task … running / succeeded / failed -- <reason>`, tracebacks. The quickest "did my click work?" check. |
+| uvicorn output | `$APP/logs/uvicorn.out` | `tail -F $APP/logs/uvicorn.out` | Is the API up ("Uvicorn running on…"), plus one HTTP access line per call (who called what, status code). |
+| One-off prep run | `$APP/logs/prep_run.out` | `less` | Historical: the first manual `prep.yml` run (2026-11-29). |
+| **DB alert log** | `/opt/oracle/diag/rdbms/orcl_p/orcl/trace/alert_orcl.log` | `sudo tail -F …/alert_orcl.log` | The database's own diary: startup/shutdown, **log switches**, archiving, `ORA-` errors, PDB open, flashback, **role changes** (switchover/failover). As primary it shows redo shipping to `ORCL_S` (`TT0n`). As standby it shows `RFS` receiving and `MRP0` applying ("Media Recovery Log …"). |
+| **Broker log** | `/opt/oracle/diag/rdbms/orcl_p/orcl/trace/drcorcl.log` | `sudo tail -F …/drcorcl.log` | Data Guard broker: health checks, `EDIT … STATE`, **switchover/failover/reinstate steps**, "Forwarding … to member". The first place to look when `dgmgrl` says WARNING/ERROR. |
+| Listener log | `/opt/oracle/diag/tnslsnr/devops_VM3/listener/trace/listener.log` | `sudo tail -F …/listener.log` | Every connection attempt (from SQL Developer, the broker, RMAN, the other host), with `establish` and the error (e.g. ORA-12514), plus `service_register` lines. Use it when a client can't connect. |
+| Listener status (live) | n/a | `sudo -iu oracle lsnrctl status` / `lsnrctl services` | Which services the listener knows **right now**. `READY` = dynamically registered by the instance; `UNKNOWN` = static entry from `listener.ora`. `orcl_rw` must be READY on the primary only. |
+| Listener alert (XML) | `/opt/oracle/diag/tnslsnr/devops_VM3/listener/alert/log.xml` | `sudo -iu oracle adrci` | XML twin of the listener log; for `adrci` queries. |
+| DB alert (XML) | `/opt/oracle/diag/rdbms/orcl_p/orcl/alert/log.xml` | `sudo -iu oracle adrci exec="set home diag/rdbms/orcl_p/orcl; show alert -tail 50"` | Same as `alert_orcl.log`; `adrci show alert -tail -f` follows it, `show problem` lists incidents. |
+| Trace files | `/opt/oracle/diag/rdbms/orcl_p/orcl/trace/*.trc` (~300) | `sudo ls -t …/trace/*.trc \| head` | Per-process detail. The alert log names the trace file to open when it reports an error. |
+| dbca | `/opt/oracle/cfgtoollogs/dbca/orcl_p/orcl_p.log` (+ `trace.log_*`) | `sudo tail -F …/orcl_p.log` | Primary database creation (`site.yml`): `DBCA_PROGRESS : NN%`, `[FATAL] [DBT-…]`. One-off. |
+| datapatch | `/opt/oracle/cfgtoollogs/sqlpatch/` | `sudo less …/sqlpatch_history.txt` | SQL patching run by dbca. |
+| SYSDBA audit | `/opt/oracle/admin/orcl_p/adump/*.aud` | `sudo ls -t /opt/oracle/admin/orcl_p/adump \| head` | One file per SYS/SYSDBA logon: SQL Developer, broker, RMAN, Ansible. Who connected as SYS, and when. |
+| Install logs | `/opt/oracle/oraInventory/logs/` | `sudo ls /opt/oracle/oraInventory/logs` | The Oracle RPM's inventory registration (2026-11-29). |
+| Package log | `/var/log/dnf.log` | `sudo tail /var/log/dnf.log` | `prep.yml` package installs (preinstall RPM, Oracle RPM, python39, …). |
+| OS log | `/var/log/messages` | `sudo tail -F /var/log/messages` · `journalctl -f` | systemd, mounts (`/u01`, `/opt/oracle` bind), kernel. **OOM-killer** lines matter on 4 GB VMs: `sudo grep -i "out of memory" /var/log/messages`. |
+| Logins | `/var/log/secure` | `sudo tail -F /var/log/secure` | SSH and sudo. On VM4 this shows Ansible (from VM3) connecting. |
+| Build summary | `/tmp/oracle_deployment_vm3.txt` | `cat` | Written by `site.yml` `post_tasks`. |
+
+#### On VM4 (`devops_VM4`, 192.168.70.132): `orcl_s`
+
+No controller here: **no `ansible.log`, `app.log` or `uvicorn.out` on VM4.**
+Everything Ansible ran on VM4, including the full RMAN duplicate output, is
+in **VM3's** `ansible.log`.
+
+| Log | Path | View it | What it's for |
+|---|---|---|---|
+| **DB alert log** | `/opt/oracle/diag/rdbms/orcl_s/orcl/trace/alert_orcl.log` | `sudo tail -F …/alert_orcl.log` | As standby (normal): `RFS` receiving redo, `MRP0` "Media Recovery Log …" / "Waiting for T-1.S-N" = apply progress. **The best live view of the RMAN duplicate** (restores, then MRP starting). As primary (after a switchover): log switches and shipping to `ORCL_P`. |
+| **Broker log** | `/opt/oracle/diag/rdbms/orcl_s/orcl/trace/drcorcl.log` | `sudo tail -F …/drcorcl.log` | Broker on the standby side: health checks, state changes forwarded to the primary, its half of a switchover/failover/reinstate. |
+| Listener log | `/opt/oracle/diag/tnslsnr/devops_VM4/listener/trace/listener.log` | `sudo tail -F …/listener.log` | Connections to VM4 (SQL Developer DG4, redo transport from the primary, broker), and `service_register` once dynamic registration works. |
+| Listener status (live) | n/a | `sudo -iu oracle lsnrctl status` | Must show `READY` entries (dynamic registration). Before 2026-12-04 VM4 only had `UNKNOWN` static entries; see lessons. |
+| DB alert (XML) / traces | `/opt/oracle/diag/rdbms/orcl_s/orcl/alert/log.xml`, `…/trace/*.trc` | `adrci` / `ls -t` | As on VM3. |
+| SYSDBA audit | `/opt/oracle/admin/orcl_s/adump/` (+ `/opt/oracle/admin/orcl/adump/` from the NOMOUNT shell instance used for the duplicate) | `sudo ls -t …` | SYS logons: RMAN AUXILIARY, broker, SQL Developer. |
+| Install / package / OS / logins | `/opt/oracle/oraInventory/logs/`, `/var/log/dnf.log`, `/var/log/messages`, `/var/log/secure` | as on VM3 | As on VM3. `secure` shows every Ansible SSH session from VM3. |
+| Build summary | `/tmp/oracle_deployment_vm4.txt` | `cat` | From `site.yml`. |
+
+No dbca log on VM4: the standby was never created with dbca, only
+duplicated by RMAN.
+
+#### Which log answers which question
+
+| Question | Look at |
+|---|---|
+| Did my Swagger click start / finish / fail, and why? | `GET /deploy/status` → `error`; VM3 `app.log`; VM3 `ansible.log` (last `fatal:`) |
+| What step is the playbook on right now? | VM3 `tail -F ansible.log` (or `/logs/latest?source=ansible`) |
+| Is the RMAN duplicate progressing? | VM4 alert log (live); VM3 `ansible.log` only at the end; or `v$session_longops` on the primary |
+| Is redo arriving and being applied? | **Standby's** alert log (`RFS`, `MRP0 … Media Recovery Log`); `dgmgrl / "show database orcl_s"` (lags) |
+| Why did a switchover / failover / reinstate misbehave? | **Both** `drcorcl.log` files, then both alert logs, then VM3 `ansible.log` |
+| Why can't SQL Developer (or a client) connect? | Listener log on the host it tried (ORA-12514 = service not registered there); `lsnrctl status` on both |
+| Did dbca fail? | VM3 `/opt/oracle/cfgtoollogs/dbca/orcl_p/orcl_p.log` |
+| Who logged in as SYS? | `adump` on that host |
+| VM sluggish / instance died suddenly? | `/var/log/messages` (OOM killer), alert log (last lines before the death) |
+| Is the API itself up? | VM3 `uvicorn.out`, `curl http://192.168.70.131:8001/api/v1/health/check` |
+
+Handy one-liners (as `devops`):
+```bash
+# follow both DB logs at once on a host (VM3 shown; on VM4 use orcl_s)
+sudo tail -F /opt/oracle/diag/rdbms/orcl_p/orcl/trace/{alert_orcl,drcorcl}.log
+# only the interesting lines
+sudo tail -F /opt/oracle/diag/rdbms/orcl_p/orcl/trace/alert_orcl.log | grep -E --line-buffered "ORA-|Media Recovery|switchover|failover|role|Archived Log"
+# live listener view
+sudo -iu oracle lsnrctl status | grep -E "^Service|READY"
 ```
 
 ## Visualizing it in Oracle SQL Developer (Windows host)
 
 Files: `python-fastapi-oracle-dg/tools/sqldeveloper/`.
-- `dg_connections.json`: three SQL Developer connections (no passwords
-  stored).
-- `dg_status.sql`: a Data Guard status worksheet.
+- `dg_connections.json`: four connections, no passwords stored.
+- `dg_status.sql`: the Data Guard status worksheet.
 
-Tested 2026-12-04 from the Windows host with SQL Developer 26.2's bundled
-JDBC driver (`ojdbc11.jar`). All three connections worked, and all nine
-worksheet queries ran on both the primary and the mounted standby. VMware
-NAT lets the host reach `192.168.70.131/132:1521`; `prep.yml` opened 1521 in
-firewalld.
+**Updated 2026-12-04 for switchover/failover.** Connections DG1/DG2 now
+**follow the primary**, and DG3/DG4 are tied to a host and work in either
+role. Verified from the Windows host with SQL Developer's bundled
+`ojdbc11.jar` in all three states:
+- VM3 primary
+- after `switchover?target=vm4`: DG1/DG2 → `orcl_s PRIMARY host=devops_VM4`
+- after switching back: DG1/DG2 → `orcl_p … devops_VM3`
 
-| Connection | Target | Connect string | Notes |
+The connection strings are the same throughout.
+
+| Connection | Connect string (summary) | Lands on | Use it for |
 |---|---|---|---|
-| `DG1 - VM3 PRIMARY orcl_p (CDB, SYSDBA)` | VM3 CDB root | `//192.168.70.131:1521/orcl_p` | full browsing |
-| `DG2 - VM3 PRIMARY orclpdb1 (PDB, SYSDBA)` | VM3 pluggable DB | `//192.168.70.131:1521/orclpdb1` | where application schemas would live |
-| `DG3 - VM4 STANDBY orcl_s (MOUNTED, SYSDBA)` | VM4 standby | `(DESCRIPTION=…(SERVICE_NAME=orcl_s)(UR=A))` | `UR=A` is required. A MOUNTED instance's service is "blocked" for normal connects. Only `v$` views work (`dba_*` → ORA-01219), so the schema tree stays empty. That's expected. |
+| `DG1 - PRIMARY CDB (orcl_rw, follows switchover-failover)` | both hosts, `FAILOVER=on`, `SERVICE_NAME=orcl_rw` | whichever DB is **primary**, CDB root | the "where is my primary?" connection: run `dg_status.sql`, DBA panel, `SWITCH LOGFILE` |
+| `DG2 - PRIMARY PDB (orclpdb1_rw, follows switchover-failover)` | both hosts, `SERVICE_NAME=orclpdb1_rw` | the primary's **PDB** `ORCLPDB1` | browsing and creating schemas/tables; what an application would use |
+| `DG3 - VM3 host orcl_p (primary or standby)` | VM3 only, `SERVICE_NAME=orcl_p`, `UR=A` | VM3's database in its current role | watching VM3 specifically (e.g. while it's the mounted standby) |
+| `DG4 - VM4 host orcl_s (primary or standby)` | VM4 only, `SERVICE_NAME=orcl_s`, `UR=A` | VM4's database in its current role | watching VM4 specifically |
 
-All three use user `sys` with role `SYSDBA`. The password is `ORACLE_PWD`
-(see "Lab credentials" above). Leave **Save Password** unticked, or tick it
-locally; it's stored only in your SQL Developer profile.
+All four use `sys` / `SYSDBA`. The password is `ORACLE_PWD` (see "Lab
+credentials").
 
-**Import:** View → Connections. Right-click the **Connections** node →
-**Import Connections…** → pick `dg_connections.json` → Next/Finish. Double-click
-a connection and enter the password when prompted.
+**How "follows the primary" works** (`rw_service.yml`, run by
+`/deploy/dr-prep`):
+- **Services:** the database has two extra services, `orcl_rw` (CDB) and
+  `orclpdb1_rw` (PDB).
+- **Triggers:** `AFTER STARTUP` and `AFTER DB_ROLE_CHANGE` triggers start
+  them only when `DATABASE_ROLE = 'PRIMARY'`, and stop them on the new
+  standby. A PDB `AFTER STARTUP` trigger starts the PDB service, and the PDB
+  open state is saved.
+- **No static listener entries** for them, so a standby's listener answers
+  ORA-12514 and the JDBC driver moves on to the next address (`FAILOVER=on`).
+- **The same alias for shell use:** `sqlplus sys/…@ORCL_RW as sysdba`
+  (`tnsnames.ora` on both hosts).
+
+**Re-import (if you imported the old 3-connection file):** in the
+Connections panel, delete the old `DG1/DG2/DG3 …` entries. Then right-click
+**Connections** → **Import Connections…** → `dg_connections.json` → Finish.
 
 **Look at Data Guard:**
-1. Open `dg_status.sql` (File → Open), choose `DG1` in the worksheet's
-   connection drop-down (top right), and press **F5** (Run Script). Then
-   switch to `DG3` and press F5 again. It shows role and open mode, DG
-   members, broker config, transport destinations, lag, DG processes
-   (TTnn/LGWR shipping on the primary, RFS/MRP0 on the standby), the last
-   archived logs with `APPLIED`, standby redo logs, and recent DG messages.
-2. Watch redo move: in a `DG1` worksheet run `ALTER SYSTEM SWITCH LOGFILE;`,
-   then rerun sections 5–7 on `DG3`. A new `sequence#` shows `APPLIED = YES`
-   within seconds.
-3. Also useful: **View → DBA** (add `DG1`) for the storage, parameter and
-   session panels, and **Tools → Real Time SQL Monitor** on `DG1`.
+1. Open `dg_status.sql`, pick **DG1** in the worksheet's connection
+   drop-down, and press **F5**. That's the primary's view. Pick the
+   standby's host connection (**DG4** while VM3 is primary, **DG3** after a
+   switchover) and press F5 again.
+2. Watch redo move: in a DG1 worksheet run `ALTER SYSTEM SWITCH LOGFILE;`,
+   then F5 on the standby's host connection. A new `sequence#` shows
+   `APPLIED = YES` within seconds.
+3. **During a switchover/failover:**
+   - Open connections on the old primary get disconnected. Reconnect **DG1**
+     and it lands on the new primary, usually within about 1 minute of the
+     API reporting success.
+   - DG1/DG2 refuse connections while no database is primary (mid-switch).
+     That's correct.
+   - DG3/DG4 keep working throughout. A mounted standby only answers
+     `v$` views, so the schema tree is empty; the worksheet works.
+4. Also useful: **View → DBA** (add DG1) for storage, parameters and
+   sessions; **Tools → Real Time SQL Monitor** on DG1.
 
 ## Changes from the original plan
 
@@ -2760,7 +2882,11 @@ GitLab (source of truth) and GitHub (public mirror). Times are lab-local.
 | 26 | `POST /switchover?target=vm4` | ✅ 160 s, "Switchover succeeded, new primary is orcl_s", broker SUCCESS. `SWITCH LOGFILE` on vm4 → vm3 MRP0 applying seq 15, transport/apply lag 0 | n/a |
 | 27 | `POST /switchover?target=vm3` (failback) | ✅ 270 s (broker took ~60 s WARNING→SUCCESS), original layout restored | n/a |
 | 28 | `POST /failover?target=vm4` with vm3 still primary | ✅ refused in 10 s by the split-brain guard ("partner orcl_p is still reachable as an open primary"), config unchanged | n/a |
-| 29 | Failover guide rewritten from the real code (sections 0 `dr_prep`, 2b `reinstate`, run steps, drill procedure, live results) | | this commit |
+| 29 | Failover guide rewritten from the real code (sections 0 `dr_prep`, 2b `reinstate`, run steps, drill procedure, live results) | | `71d2f8f` |
+| 30 | SQL Developer "follow the primary": `rw_service.yml` (in `/dr-prep`) creates `orcl_rw` + `orclpdb1_rw` with STARTUP/DB_ROLE_CHANGE triggers and PDB SAVE STATE; `dg_connections.json` rewritten (DG1/DG2 follow the primary, DG3/DG4 tied to a host with `UR=A`). First `/dr-prep` hit an Ansible arg-splitting error on `ESCAPE ''`; fixed. | services READY on the primary only | `df82d77`, `af8e905` |
+| 31 | Follow test after `switchover?target=vm4`: DG1/DG2 → ORA-12514 on VM4. Root cause: `local_listener=LISTENER_ORCL` (set by dbca, copied by DUPLICATE) only resolved on VM3. **VM4 had never registered dynamically.** Fixed: alias in the template for every host, `network.yml`, and listener.yml re-sets `local_listener` in memory + `ALTER SYSTEM REGISTER`. | VM4 `lsnrctl`: `orcl_rw`, `orclpdb1_rw` READY | `3c85fb4`, `a80f269` |
+| 32 | Re-test with VM4 primary: DG1/DG2 → `orcl_s PRIMARY host=devops_VM4`; switchback to vm3 in **70 s** (vs 270 s before the listener fix); DG1/DG2 → `orcl_p … devops_VM3`. | connections follow both ways | n/a |
+| 33 | Docs: full log reference (VM3/VM4 shell view, paths, commands, purpose, question→log map); SQL Developer section for role transitions | | this commit |
 
 ## Current state snapshot (2026-12-04)
 
@@ -2779,7 +2905,8 @@ GitLab (source of truth) and GitHub (public mirror). Times are lab-local.
 | DG params | `log_archive_config=DG_CONFIG=(orcl_p,orcl_s)`; `log_archive_dest_2` **set by the broker**: `service="ORCL_S" ASYNC NOAFFIRM … valid_for=(online_logfile,all_roles)`; `fal_server` cleared by the broker; `standby_file_management=AUTO`; `dg_broker_start=TRUE` | `fal_server=ORCL_P`; `log_archive_dest_2` empty (gets set on role change) |
 | Broker | `orcl_dg`, MaxPerformance, **SUCCESS**, Fast-Start Failover disabled; switchover tested both ways | |
 | Flashback Database | **ON** (since `/dr-prep`, 2026-12-04) | **ON** |
-| Listener | `LISTENER` on 192.168.70.131:1521; static `orcl_p`, `orcl_p_DGMGRL` | 192.168.70.132:1521; static `orcl_s`, `orcl_s_DGMGRL` |
+| Listener | `LISTENER` on 192.168.70.131:1521; static `orcl_p`, `orcl_p_DGMGRL`; dynamic registration via `LISTENER_ORCL` | 192.168.70.132:1521; static `orcl_s`, `orcl_s_DGMGRL`; dynamic registration **fixed 2026-12-04** |
+| Role-based services | `orcl_rw` (CDB), `orclpdb1_rw` (PDB): **running only on the current primary** | defined, started automatically when it becomes primary |
 | Services | uvicorn :8001 (`setsid nohup .venv/bin/uvicorn …`); Swagger `http://192.168.70.131:8001/api/docs` | n/a |
 | Controller toolchain | Python 3.9.6 venv, ansible-core 2.13.13, ansible.posix 1.6.2, FastAPI 0.109.0 | n/a |
 | Not yet | Instances/listener are **not** set to auto-start on reboot (no systemd unit / `oratab` `Y`); after a VM reboot, start the listener and `startup` (VM3) / `startup mount` (VM4) by hand | same |
@@ -2890,6 +3017,27 @@ refer to "Bugs fixed" above.
 - **Guard failover against split-brain**: probe the partner and refuse if
   it's still an open primary. Switchover is the tool for planned moves.
 
+- **`local_listener` aliases must resolve on every host.** dbca set
+  `local_listener=LISTENER_ORCL` and appended that alias only to VM3's
+  `tnsnames.ora`. RMAN `DUPLICATE … SPFILE` copied the parameter to VM4,
+  where it didn't resolve, so **VM4 never registered any dynamic service**.
+  The broker and RMAN still worked because they use static entries, which
+  hid the bug for days. A running instance keeps the failed lookup until
+  `local_listener` is set again (`ALTER SYSTEM SET local_listener=… SCOPE=MEMORY`
+  + `ALTER SYSTEM REGISTER`). Check with `lsnrctl status`: you want `READY`,
+  not just `UNKNOWN`.
+- **Role-based services are how clients follow the primary**:
+  `DBMS_SERVICE` + `AFTER STARTUP`/`AFTER DB_ROLE_CHANGE` triggers that
+  start the service only when `DATABASE_ROLE='PRIMARY'`, a client
+  descriptor listing both hosts with `FAILOVER=on`, and **no** static
+  listener entry for that service. Dictionary objects replicate, so create
+  them once on the primary.
+- After a role change, allow up to about 1 minute for service registration
+  before declaring a connection broken.
+- Ansible's argument splitter can't handle `''` inside a `shell:` block
+  (`failed at splitting arguments`). Avoid backslash-quote in SQL there
+  (`ESCAPE ''` → use an `IN (…)` list).
+
 ### Ansible
 - `include_role`/`include_tasks` + `--tags` is unreliable here, so add
   **dedicated playbooks** for partial runs (`prep.yml`) instead of tag
@@ -2952,12 +3100,12 @@ refer to "Bugs fixed" above.
 | 2 | Pull MSSQL FastAPI fixes onto VM1 and restart its uvicorn | ☐ open | `c568a42`; VM1 currently off |
 | 3 | Consolidate the pending VMware snapshot on VM3/VM4 | ☐ open | Snapshot Manager → consolidate; not blocking |
 | 4 | Auto-start DB + listener on reboot | ☐ open | systemd unit or `dbstart` with `/etc/oratab` `Y`; standby must `startup mount` |
-| 5 | Switchover/failover endpoints + live drill | ◐ mostly done | endpoints built; **switchover tested both ways**, split-brain guard tested; **forced failover + reinstate drill not yet run** (procedure in the failover guide) |
+| 5 | Switchover/failover endpoints + live drill | ◐ mostly done | endpoints built; **switchover tested both ways (3×)**, split-brain guard tested; **forced failover + reinstate drill not yet run** (procedure in the failover guide) |
 | 6 | Teardown / rewind / reset-baseline for the RPM install | ☐ open | `dnf remove oracle-database-ee-19c`, umount `/opt/oracle`, drop the fstab bind line, wipe `/u01/oracle`; keep `/u01/stage/*.rpm` |
 | 7 | Sync-rebuild of the standby | ☐ open | per `oracle-dataguard-sync-rebuild-implementation.md` |
 | 8 | Flashback Database on both sides | ✅ done | `/dr-prep` 2026-12-04 |
 | 9 | Optional: Release Update (OPatch + datapatch) | ☐ idea | base 19.3 only today |
 | 10 | Optional: try MaxAvailability (SYNC) | ☐ idea | `dg_protection_mode` var |
 | 11 | Optional: `/validate` via the API for a recorded run | ☐ optional | the same checks already ran inside `/dataguard` |
-| 12 | SQL Developer DG1 connection: add `UR=A` so it also works while VM3 is a mounted standby (after a switchover/failover) | ☐ small | DG3 already has it |
+| 12 | SQL Developer connections that survive switchover/failover | ✅ done | DG1/DG2 follow the primary (`orcl_rw`/`orclpdb1_rw`), DG3/DG4 host-bound with `UR=A`; verified both directions |
 | ✔ | VM resize, code, prep, primary, standby, broker, SQL Developer, dr-prep, switchover both ways | ✅ done | see the journal above |
