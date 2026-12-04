@@ -35,9 +35,10 @@
 > `/switchover?target=`, `/failover?target=`, `/reinstate?target=`.
 > **Switchover was verified both ways on the real pair:** vm3→vm4 in
 > 2 min 40 s, redo then flowed vm4→vm3 with zero lag, and vm4→vm3 again in
-> 4 min 30 s, with broker `SUCCESS` each time. The failover **split-brain
-> guard** was verified, refusing while the primary was up. The forced
-> failover → reinstate drill is ready; see "Run it — forced failover drill".
+> 4 min 30 s, with broker `SUCCESS` each time (70 s once the VM4 listener
+> fix was in). The failover **split-brain guard** was verified, and the
+> **forced failover → reinstate drill passed** (failover 40 s, reinstate 70 s,
+> zero data loss), including reboots of both VMs mid-drill (OS auto-start).
 > Every code listing below is regenerated from the real files. Differences
 > from the original plan and the live findings are in
 > [Live results and lessons](#live-results-and-lessons-2026-12-04).
@@ -1114,6 +1115,11 @@ running → HTTP 409.
 
 ## Run it — forced failover drill (vm3 primary "dies", vm4 takes over, vm3 is reinstated)
 
+**Done live on 2026-12-04, all steps passed.** See Live results. With OS
+auto-start installed, a rebooted host comes back in the right mode by
+itself: OPEN as primary, MOUNT as standby, blocked as "needs reinstate"
+if it was failed over from.
+
 Prerequisite: `/dr-prep` has run (Flashback ON both sides). Otherwise step
 4 can't work.
 
@@ -1216,7 +1222,12 @@ SQL Developer: see "SQL Developer during a switchover/failover" above.
 | SQL Developer connections after `switchover?target=vm4` | ❌ DG1/DG2 ORA-12514 on vm4. VM4 had **never registered dynamically** (`local_listener=LISTENER_ORCL` didn't resolve there). Fixed: alias in `tnsnames.ora` on every host + re-set `local_listener` + `ALTER SYSTEM REGISTER` (`network.yml`) |
 | …after the fix (vm4 primary) | ✅ DG1/DG2 → `orcl_s PRIMARY devops_VM4`; DG3/DG4 OK |
 | `/switchover?target=vm3` after the listener fix | ✅ **70 s** (was 270 s); DG1/DG2 → `orcl_p devops_VM3` |
-| Forced failover + reinstate drill | ⏳ ready, not yet run |
+| Drill: `SHUTDOWN ABORT` on vm3 (primary) → `/failover?target=vm4` | ✅ **40 s**; guard saw ORA-01034 (partner down) and allowed it; broker: `orcl_p` ORA-16661 needs reinstatement |
+| Data check on the new primary | ✅ **zero data loss**: the row committed seconds before the abort (no log switch) was there |
+| Reboot vm4 while primary | ✅ `oracle-dg.service` opened it in about 1 min; rw services re-registered |
+| `/reinstate?target=vm3` | ✅ **70 s**: "Reinstatement of database orcl_p succeeded" (flashback + convert) |
+| Reboot vm3 while standby (+ API host) | ✅ mounted, MRP back about 25 s later, API back |
+| `/switchover?target=vm3` | ✅ 60 s; row written on vm4 during the outage present on vm3; SQL Developer DG1/DG2 followed every move |
 
 Lessons:
 - Use **SYS + password** for broker commands that restart instances or
@@ -1230,6 +1241,13 @@ Lessons:
   reports Insufficient SRLs.
 - **Turn on Flashback before you need it.** Reinstatement after a failover
   depends on flashback logs from before the failover.
+- **The drill in numbers:** failover 40 s, reinstate 70 s, switchback 60 s.
+  ASYNC RPO was zero, because real-time transport had already shipped the
+  last commit. Sequence/identity caches are lost on failover, so expect
+  gaps.
+- After a failover, the old primary must not just be started: the broker
+  blocks it from opening (ORA-16649) until `REINSTATE`. The OS auto-start
+  script treats that as expected.
 - **Dynamic registration must work on both hosts**, or role-based services
   (and anything else non-static) vanish after a switchover.
   `lsnrctl status` should show `READY` entries on the standby's host too.

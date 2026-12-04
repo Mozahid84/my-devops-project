@@ -15,7 +15,8 @@
 > `devops_VM3`/`devops_VM4` between 2026-11-29 and 2026-12-03. The broker
 > reports `SUCCESS` with zero transport/apply lag. 21 bugs were found and
 > fixed on the way. Role transitions (switchover both ways, failover with a
-> split-brain guard, reinstate) were added and tested 2026-12-04. See [Build journal](#build-journal-chronological-with-commits),
+> split-brain guard, reinstate) were added and tested 2026-12-04, including a
+> forced-failover drill with zero data loss, and OS auto-start after reboot. See [Build journal](#build-journal-chronological-with-commits),
 > [Lessons learned](#lessons-learned) and [Open items](#open-items--tracker)
 > at the end for the full history and what's next.
 
@@ -228,6 +229,13 @@ rw_service_name: "{{ db_name }}_rw"                 # CDB service that runs only
 pdb_rw_service_name: "{{ oracle_pdb_name }}_rw"     # same, inside the PDB
 dg_protection_mode: "MaxPerformance"            # async, no dedicated network -- see design doc
 local_cert_relay_dir: "./backups/oracle_dg_relay"   # password file + tnsnames relay, same pattern as MSSQL AG certs
+
+# OS auto-start (autostart.yml)
+api_host: "vm3"                                  # controller host that runs the FastAPI service
+api_port: 8001
+api_user: "devops"
+api_project_dir: "/home/devops/devops/my-devops-project/python-fastapi-oracle-dg"
+manage_api_service: false                        # true only from playbooks/autostart.yml (CLI); never via the API itself
 
 # Extra packages on top of what oracle-database-preinstall-19c pulls in.
 oracle_required_packages:
@@ -1359,6 +1367,272 @@ these `include_tasks` correctly — run whole playbooks (optionally
 `--limit`), same as that project already does.
 
 ---
+### `tasks/autostart.yml` (added 2026-12-04: OS auto-start after reboot)
+
+Installs `/usr/local/bin/oracle-dg-ctl` + `oracle-dg.service` on both hosts,
+and `oracle-dg-api.service` on the controller (only when
+`manage_api_service=true`, i.e. from `playbooks/autostart.yml` on the CLI).
+`site.yml` runs it for the DB unit, so new builds get auto-start.
+
+```yaml
+---
+# OS-side auto-start after a VM reboot (both hosts):
+#   /usr/local/bin/oracle-dg-ctl   role-aware start/stop/status script
+#   oracle-dg.service              systemd unit: listener + DB, enabled at boot
+# and, on the controller host only (VM3):
+#   oracle-dg-api.service          the FastAPI/uvicorn controller
+#
+# Enabling + starting oracle-dg.service on a running DB is safe: the script
+# sees the instance already up and only (re)registers it. Starting it marks
+# the unit "active", which is what makes systemd run ExecStop (SHUTDOWN
+# IMMEDIATE) on a clean reboot instead of killing the instance.
+#
+# The RPM's own /etc/init.d/oracledb_ORCLCDB-19c is for Oracle's sample
+# ORCLCDB database (configure/delete); it is NOT used for this database.
+#
+# Run from the CLI on VM3, NOT via the API: (re)starting oracle-dg-api.service
+# would kill the uvicorn process that is running the playbook.
+
+- name: Install the role-aware control script
+  template:
+    src: oracle-dg-ctl.sh.j2
+    dest: /usr/local/bin/oracle-dg-ctl
+    owner: root
+    group: "{{ oracle_group }}"
+    mode: '0755'
+  tags: [autostart]
+
+- name: Install the oracle-dg systemd unit
+  template:
+    src: oracle-dg.service.j2
+    dest: /etc/systemd/system/oracle-dg.service
+    mode: '0644'
+  register: dg_unit
+  tags: [autostart]
+
+- name: Mark this database in /etc/oratab (N = not managed by dbstart; systemd does it)
+  lineinfile:
+    path: /etc/oratab
+    regexp: '^{{ oracle_sid }}:'
+    line: "{{ oracle_sid }}:{{ oracle_home }}:N"
+    create: yes
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    mode: '0664'
+  tags: [autostart]
+
+- name: Enable and start oracle-dg (no-op for an already running database)
+  systemd:
+    name: oracle-dg.service
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  tags: [autostart]
+
+- name: Install the API unit (controller host only)
+  template:
+    src: oracle-dg-api.service.j2
+    dest: /etc/systemd/system/oracle-dg-api.service
+    mode: '0644'
+  when: inventory_hostname == api_host and (manage_api_service | bool)
+  tags: [autostart, api]
+
+# A uvicorn started by hand (setsid nohup) would hold port 8001 and make the
+# unit fail; stop it only if it isn't the unit's own process.
+- name: Stop a hand-started uvicorn before handing over to systemd
+  shell: |
+    if ! systemctl is-active -q oracle-dg-api.service; then
+      pkill -f "[u]vicorn app.main:app --host 0.0.0.0 --port {{ api_port }}" && echo STOPPED || true
+    fi
+  register: manual_uvicorn
+  changed_when: "'STOPPED' in manual_uvicorn.stdout"
+  when: inventory_hostname == api_host and (manage_api_service | bool)
+  tags: [autostart, api]
+
+- name: Enable and start the API unit
+  systemd:
+    name: oracle-dg-api.service
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  when: inventory_hostname == api_host and (manage_api_service | bool)
+  tags: [autostart, api]
+
+- name: Show the control script's view
+  become: yes
+  become_user: "{{ oracle_user }}"
+  command: /usr/local/bin/oracle-dg-ctl status
+  register: ctl_status
+  changed_when: false
+  tags: [autostart]
+
+- name: Display auto-start status
+  debug:
+    msg: "{{ inventory_hostname }}: {{ ctl_status.stdout_lines }} | oracle-dg enabled{{ ' | oracle-dg-api enabled' if inventory_hostname == api_host else '' }}"
+  tags: [autostart]
+```
+
+### `templates/oracle-dg-ctl.sh.j2`
+
+The role-aware control script: mount, read the role from the control file,
+open **only if PRIMARY**. A standby stays MOUNTED (opening it = Active Data
+Guard, separately licensed) and the broker restarts redo apply. An old,
+failed-over primary is blocked by the broker (ORA-16649); that's logged,
+not treated as a failure.
+
+```bash
+#!/bin/bash
+# {{ ansible_managed | default('Managed by Ansible') }} -- oracle_dg role, autostart.yml
+#
+# Role-aware start/stop for this host's Oracle listener + database
+# ({{ (oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}, SID {{ oracle_sid }}). Called by systemd (oracle-dg.service) as the
+# oracle user; also safe to run by hand: `sudo -iu oracle /usr/local/bin/oracle-dg-ctl status`.
+#
+# start: listener up -> instance STARTUP MOUNT -> read the role from the
+#        controlfile -> OPEN only if PRIMARY. A physical standby stays
+#        MOUNTED (opening it read-only = Active Data Guard, separately
+#        licensed); the broker (dg_broker_start=TRUE) restarts redo apply.
+#        An old primary that was failed over FROM is blocked from opening by
+#        the broker (ORA-16649) -- that's logged, not treated as a failure;
+#        bring it back with POST /deploy/reinstate.
+# stop:  SHUTDOWN IMMEDIATE, then stop the listener.
+
+export ORACLE_BASE={{ oracle_base }}
+export ORACLE_HOME={{ oracle_home }}
+export ORACLE_SID={{ oracle_sid }}
+export PATH=$ORACLE_HOME/bin:$PATH
+LISTENER={{ listener_name }}
+
+log() { echo "oracle-dg-ctl: $*"; }
+
+sql() {  # run SQL as sysdba, print the result without headers
+  sqlplus -s / as sysdba <<EOF
+SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+$1
+EXIT;
+EOF
+}
+
+instance_status() { sql "SELECT status FROM v\$instance;" 2>/dev/null | grep -E '^(STARTED|MOUNTED|OPEN)' | head -1; }
+db_role()         { sql "SELECT database_role FROM v\$database;" | grep -E 'PRIMARY|STANDBY' | head -1 | xargs; }
+
+start_listener() {
+  if lsnrctl status "$LISTENER" >/dev/null 2>&1; then
+    log "listener $LISTENER already running"
+  else
+    lsnrctl start "$LISTENER" >/dev/null && log "listener $LISTENER started"
+  fi
+}
+
+do_start() {
+  start_listener
+  case "$(instance_status)" in
+    OPEN|MOUNTED) log "instance already $(instance_status)";;
+    STARTED)      log "instance NOMOUNT -> mounting"; sql "ALTER DATABASE MOUNT;";;
+    *)            log "starting instance MOUNT"; sql "STARTUP MOUNT;" >/dev/null;;
+  esac
+  role=$(db_role)
+  log "database role: ${role:-unknown}"
+  if [ "$role" = "PRIMARY" ] && [ "$(instance_status)" = "MOUNTED" ]; then
+    out=$(sql "ALTER DATABASE OPEN;")
+    if echo "$out" | grep -q 'ORA-16649'; then
+      log "OPEN blocked by the broker (ORA-16649): this database was failed over from -- needs REINSTATE"
+    elif echo "$out" | grep -q 'ORA-'; then
+      log "OPEN failed: $out"
+    else
+      log "database opened (PDBs follow their saved state; rw services start via trigger)"
+    fi
+  elif [ "$role" = "PHYSICAL STANDBY" ]; then
+    # The broker normally restarts MRP within a minute; make sure.
+    for i in $(seq 1 18); do
+      n=$(sql "SELECT COUNT(*) FROM v\$managed_standby WHERE process LIKE 'MRP%';" | xargs)
+      [ "${n:-0}" -ge 1 ] && { log "redo apply (MRP) running"; break; }
+      sleep 5
+    done
+    [ "${n:-0}" -ge 1 ] || log "WARNING: MRP not running after 90 s -- check: dgmgrl / \"show database $(sql "SELECT db_unique_name FROM v\$database;" | xargs)\""
+  fi
+  sql "ALTER SYSTEM REGISTER;" >/dev/null 2>&1
+  log "status: $(instance_status) / ${role:-unknown}"
+  return 0
+}
+
+do_stop() {
+  if [ -n "$(instance_status)" ]; then
+    log "SHUTDOWN IMMEDIATE"; sql "SHUTDOWN IMMEDIATE;" >/dev/null
+  else
+    log "instance not running"
+  fi
+  lsnrctl stop "$LISTENER" >/dev/null 2>&1 && log "listener stopped"
+  return 0
+}
+
+case "$1" in
+  start)  do_start ;;
+  stop)   do_stop ;;
+  status) echo "listener: $(lsnrctl status "$LISTENER" >/dev/null 2>&1 && echo up || echo down)"
+          echo "instance: $(instance_status || true)"
+          [ -n "$(instance_status)" ] && echo "role: $(db_role)" ;;
+  *)      echo "usage: $0 {start|stop|status}"; exit 2 ;;
+esac
+```
+
+### `templates/oracle-dg.service.j2`
+
+```ini
+# {{ ansible_managed | default('Managed by Ansible') }} -- oracle_dg role, autostart.yml
+[Unit]
+Description=Oracle 19c listener + database {{ (oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }} (role-aware: primary OPEN, standby MOUNT)
+After=network-online.target local-fs.target
+Wants=network-online.target
+# /u01 (data disk) and /opt/oracle (bind mount of /u01/oracle) must be there first
+RequiresMountsFor={{ u01_mount }} {{ oracle_base }}
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User={{ oracle_user }}
+Group={{ oracle_group }}
+ExecStart=/usr/local/bin/oracle-dg-ctl start
+ExecStop=/usr/local/bin/oracle-dg-ctl stop
+TimeoutStartSec=900
+TimeoutStopSec=600
+# systemd does NOT apply /etc/security/limits.d (pam_limits) to services --
+# give the instance the oracle-database-preinstall-19c limits explicitly.
+LimitNOFILE=65536
+LimitNPROC=16384
+LimitSTACK=33554432
+LimitMEMLOCK=infinity
+LimitCORE=infinity
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### `templates/oracle-dg-api.service.j2`
+
+```ini
+# {{ ansible_managed | default('Managed by Ansible') }} -- oracle_dg role, autostart.yml
+# The FastAPI controller (Swagger on :{{ api_port }}) on the controller host.
+[Unit]
+Description=Oracle Data Guard FastAPI controller (uvicorn :{{ api_port }})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ api_user }}
+WorkingDirectory={{ api_project_dir }}
+ExecStart={{ api_project_dir }}/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port {{ api_port }}
+Restart=on-failure
+RestartSec=5
+# Ansible runs are children of this process: give playbooks time to finish on stop
+TimeoutStopSec=120
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
+```
+
 ## Part 4 — Playbooks, inventory, and `ansible.cfg`
 
 ### `ansible/inventory/hosts.ini`
@@ -1436,6 +1710,33 @@ idempotently, so running `prep` first is optional.
         - install_software.yml
 ```
 
+### `ansible/playbooks/autostart.yml`
+
+Run from the CLI on VM3 (never through the API: it (re)starts the API
+process itself).
+
+```yaml
+---
+# OS-side auto-start after reboot: oracle-dg.service on both hosts (role-aware
+# listener + DB start/stop) and oracle-dg-api.service (uvicorn) on the
+# controller. Run from the CLI on VM3 -- NOT through the API (it restarts the
+# API process):
+#   cd ~/devops/my-devops-project/python-fastapi-oracle-dg
+#   .venv/bin/ansible-playbook ansible/playbooks/autostart.yml
+- name: Enable OS auto-start for Oracle (and the API on the controller)
+  hosts: oracle_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run autostart tasks
+      include_role:
+        name: oracle_dg
+        tasks_from: autostart.yml
+      vars:
+        manage_api_service: true
+```
+
 ### `ansible/playbooks/site.yml`
 
 ```yaml
@@ -1475,6 +1776,7 @@ idempotently, so running `prep` first is optional.
         - install_software.yml
         - listener.yml
         - primary_db.yml
+        - autostart.yml        # DB auto-start unit (API unit only via playbooks/autostart.yml)
       tags:
         - site
 
@@ -2437,8 +2739,10 @@ ls /u01/stage/oracle-database-ee-19c-1.0-1.x86_64.rpm
 # 6. prep phase directly (or via the API, Part 7)
 ansible-playbook ansible/playbooks/prep.yml      # live: ok=27 changed=10 failed=0 per host; rerun changed=0
 
-# 7. the API
+# 7. the API (first time by hand; since 2026-12-04 it's a systemd service:)
 uvicorn app.main:app --host 0.0.0.0 --port 8001
+#    .venv/bin/ansible-playbook ansible/playbooks/autostart.yml   # -> oracle-dg.service + oracle-dg-api.service
+#    then: sudo systemctl status oracle-dg-api
 ```
 
 Confirm it's up:
@@ -2581,6 +2885,42 @@ curl -X POST http://localhost:8001/api/v1/deploy/full-dg           # rebuild fro
   the standby, and
   `dgmgrl sys/'<ORACLE_PWD>'@ORCL_P "SHOW CONFIGURATION"`.
 
+### Services and auto-start (OS side, since 2026-12-04)
+
+Both VMs now start Oracle by themselves after a reboot, in the **right
+mode for the current role**, and VM3 also starts the API. Installed by
+`ansible/playbooks/autostart.yml` (CLI on VM3); the DB part is also in
+`site.yml`.
+
+| Unit / script | Host | What it does |
+|---|---|---|
+| `oracle-dg.service` | VM3 + VM4 | `oneshot` + `RemainAfterExit`, `User=oracle`, `RequiresMountsFor=/u01 /opt/oracle`. **Start:** `oracle-dg-ctl start`. **Stop / clean reboot:** `oracle-dg-ctl stop` (`SHUTDOWN IMMEDIATE`, listener stop). Sets the Oracle limits itself (`LimitNOFILE`, `LimitNPROC`, `LimitSTACK`, `LimitMEMLOCK`), because systemd ignores `/etc/security/limits.d`. |
+| `/usr/local/bin/oracle-dg-ctl` | VM3 + VM4 | `start`: listener up → `STARTUP MOUNT` → read the role → **`OPEN` only if PRIMARY**. As standby it stays MOUNTED and confirms MRP within 90 s; an old failed-over primary gets ORA-16649 and is logged as "needs REINSTATE". `stop`, `status`. |
+| `oracle-dg-api.service` | VM3 | uvicorn on :8001 as `devops`, `Restart=on-failure`. Replaces the `setsid nohup …` command from Part 6. |
+| `/etc/oratab` | VM3 + VM4 | `orcl:/opt/oracle/product/19c/dbhome_1:N` (`N`: systemd starts it, not `dbstart`) |
+| `/etc/init.d/oracledb_ORCLCDB-19c` | both (from the RPM) | **not used.** It's the RPM's helper for Oracle's sample `ORCLCDB` database. |
+
+```bash
+# status
+systemctl status oracle-dg oracle-dg-api          # VM4 has only oracle-dg
+sudo -iu oracle /usr/local/bin/oracle-dg-ctl status
+# what happened at boot
+sudo journalctl -u oracle-dg -b --no-pager        # "database role: …", "database opened" / "redo apply (MRP) running"
+sudo journalctl -u oracle-dg-api -f               # API stdout/stderr (replaces logs/uvicorn.out)
+# manual control (instead of sqlplus startup/shutdown)
+sudo systemctl stop oracle-dg     # SHUTDOWN IMMEDIATE + listener stop
+sudo systemctl start oracle-dg    # role-aware start
+sudo systemctl restart oracle-dg-api   # only when NO playbook is running (runs are children of the API)
+```
+
+**Verified by reboot (2026-12-04, during the failover drill):**
+- **VM4 rebooted as PRIMARY:** SSH back in ~30 s; the unit started the
+  listener, mounted, read `PRIMARY`, opened (08:44:53), and `orcl_rw` /
+  `orclpdb1_rw` re-registered (the PDB opened from its saved state).
+- **VM3 rebooted as STANDBY** (and controller): SSH back in ~35 s;
+  mounted, read `PHYSICAL STANDBY`, the broker restarted MRP ~25 s later,
+  and `oracle-dg-api` brought Swagger back (HTTP 200) with no manual steps.
+
 ### Log files: where, how to view, and what for
 
 All paths were verified on the live VMs on 2026-12-04. Oracle paths follow
@@ -2597,7 +2937,9 @@ when a log rotates.
 |---|---|---|---|
 | **Ansible run log** | `$APP/logs/ansible.log` | `tail -F $APP/logs/ansible.log` · Swagger `GET /logs/latest?source=ansible` | Every playbook run, for **both** hosts (VM3 is the controller): which `TASK [...]` is running, `fatal:` errors, `PLAY RECAP`. Survives API restarts. A `shell` task's output (RMAN, dgmgrl, dbca) appears only **when the task finishes**. Contains the SYS password in clear text (local file only). |
 | API events | `$APP/logs/app.log` | `tail -F $APP/logs/app.log` · Swagger `GET /logs/latest` | FastAPI side: requests received, `Task … running / succeeded / failed -- <reason>`, tracebacks. The quickest "did my click work?" check. |
-| uvicorn output | `$APP/logs/uvicorn.out` | `tail -F $APP/logs/uvicorn.out` | Is the API up ("Uvicorn running on…"), plus one HTTP access line per call (who called what, status code). |
+| API service journal | `journalctl -u oracle-dg-api` | `sudo journalctl -u oracle-dg-api -f` | Since 2026-12-04 the API runs under systemd: "Uvicorn running on…", one HTTP access line per call, crashes and restarts. |
+| uvicorn output (old) | `$APP/logs/uvicorn.out` | `less` | Only from the hand-started `setsid nohup` era (before the API unit). |
+| **DB auto-start journal** | `journalctl -u oracle-dg` | `sudo journalctl -u oracle-dg -b` | What the role-aware start did at boot (role found, OPEN vs MOUNT, MRP check, ORA-16649 "needs reinstate"), and the shutdown on stop/reboot. |
 | One-off prep run | `$APP/logs/prep_run.out` | `less` | Historical: the first manual `prep.yml` run (2026-11-29). |
 | **DB alert log** | `/opt/oracle/diag/rdbms/orcl_p/orcl/trace/alert_orcl.log` | `sudo tail -F …/alert_orcl.log` | The database's own diary: startup/shutdown, **log switches**, archiving, `ORA-` errors, PDB open, flashback, **role changes** (switchover/failover). As primary it shows redo shipping to `ORCL_S` (`TT0n`). As standby it shows `RFS` receiving and `MRP0` applying ("Media Recovery Log …"). |
 | **Broker log** | `/opt/oracle/diag/rdbms/orcl_p/orcl/trace/drcorcl.log` | `sudo tail -F …/drcorcl.log` | Data Guard broker: health checks, `EDIT … STATE`, **switchover/failover/reinstate steps**, "Forwarding … to member". The first place to look when `dgmgrl` says WARNING/ERROR. |
@@ -2629,6 +2971,7 @@ in **VM3's** `ansible.log`.
 | Listener status (live) | n/a | `sudo -iu oracle lsnrctl status` | Must show `READY` entries (dynamic registration). Before 2026-12-04 VM4 only had `UNKNOWN` static entries; see lessons. |
 | DB alert (XML) / traces | `/opt/oracle/diag/rdbms/orcl_s/orcl/alert/log.xml`, `…/trace/*.trc` | `adrci` / `ls -t` | As on VM3. |
 | SYSDBA audit | `/opt/oracle/admin/orcl_s/adump/` (+ `/opt/oracle/admin/orcl/adump/` from the NOMOUNT shell instance used for the duplicate) | `sudo ls -t …` | SYS logons: RMAN AUXILIARY, broker, SQL Developer. |
+| **DB auto-start journal** | `journalctl -u oracle-dg` | `sudo journalctl -u oracle-dg -b` | Boot-time role-aware start (OPEN as primary / MOUNT + MRP as standby), shutdown on reboot |
 | Install / package / OS / logins | `/opt/oracle/oraInventory/logs/`, `/var/log/dnf.log`, `/var/log/messages`, `/var/log/secure` | as on VM3 | As on VM3. `secure` shows every Ansible SSH session from VM3. |
 | Build summary | `/tmp/oracle_deployment_vm4.txt` | `cat` | From `site.yml`. |
 
@@ -2648,7 +2991,8 @@ duplicated by RMAN.
 | Did dbca fail? | VM3 `/opt/oracle/cfgtoollogs/dbca/orcl_p/orcl_p.log` |
 | Who logged in as SYS? | `adump` on that host |
 | VM sluggish / instance died suddenly? | `/var/log/messages` (OOM killer), alert log (last lines before the death) |
-| Is the API itself up? | VM3 `uvicorn.out`, `curl http://192.168.70.131:8001/api/v1/health/check` |
+| Is the API itself up? | `systemctl status oracle-dg-api`, `journalctl -u oracle-dg-api`, `curl http://192.168.70.131:8001/api/v1/health/check` |
+| Did the database come up after a reboot, and in which mode? | `sudo journalctl -u oracle-dg -b`, then the alert log |
 
 Handy one-liners (as `devops`):
 ```bash
@@ -2888,6 +3232,21 @@ GitLab (source of truth) and GitHub (public mirror). Times are lab-local.
 | 32 | Re-test with VM4 primary: DG1/DG2 → `orcl_s PRIMARY host=devops_VM4`; switchback to vm3 in **70 s** (vs 270 s before the listener fix); DG1/DG2 → `orcl_p … devops_VM3`. | connections follow both ways | n/a |
 | 33 | Docs: full log reference (VM3/VM4 shell view, paths, commands, purpose, question→log map); SQL Developer section for role transitions | | this commit |
 
+### 2026-12-04 (evening): OS auto-start + forced failover drill
+
+| # | What | Result / evidence | Commit |
+|---|---|---|---|
+| 34 | Checked: `oracle` OS password now set on both VMs (`passwd -S` → `PS`), done by the user | ✅ tracker item 1 | n/a |
+| 35 | OS auto-start: `oracle-dg-ctl` (role-aware) + `oracle-dg.service` on both hosts, `oracle-dg-api.service` on VM3, `/etc/oratab` `N`, `playbooks/autostart.yml`; `site.yml` installs the DB unit. Applied on the live pair from the CLI: both units `enabled / active`; journal showed "instance already OPEN / PRIMARY" (VM3) and "MOUNTED / PHYSICAL STANDBY, MRP running" (VM4). | ✅ | `ee4a463` |
+| 36 | Drill prep: `system.dg_drill` table in `ORCLPDB1`; row 1 committed + log switch; row 2 committed **without** a log switch | | n/a |
+| 37 | `SHUTDOWN ABORT` of the VM3 primary (08:42:28) → `POST /failover?target=vm4`: the guard saw ORA-01034 (partner down) and allowed it; "Failover succeeded, new primary is orcl_s" in **40 s**; broker: `orcl_p` disabled, ORA-16661 needs reinstatement | ✅ | n/a |
+| 38 | On the new primary: **both rows 1 and 2 present → zero data loss** even under ASYNC (real-time shipping into SRLs had already sent row 2's redo); `orcl_rw`/`orclpdb1_rw` registered on VM4 by themselves; row 3 written on VM4 | ✅ | n/a |
+| 39 | **Reboot VM4 while PRIMARY** (08:43:57): back in ~30 s; `oracle-dg` mounted, read PRIMARY, opened (08:44:53); rw services re-registered | ✅ primary auto-start path | n/a |
+| 40 | `POST /reinstate?target=vm3`: "Reinstatement of database orcl_p succeeded" in **70 s** (flashback to the failover SCN + convert); broker SUCCESS | ✅ | n/a |
+| 41 | **Reboot VM3 while STANDBY + controller** (08:47:08): back in ~35 s; mounted, read PHYSICAL STANDBY, MRP restarted by the broker ~25 s later; `oracle-dg-api` up (HTTP 200) | ✅ standby + API auto-start | n/a |
+| 42 | `POST /switchover?target=vm3`: **60 s**; VM3 shows rows 1, 2 and **21** (written on VM4; the identity jumped 2→21 because of the lost sequence cache); SQL Developer DG1/DG2 → VM3, DG3/DG4 OK | ✅ original layout | n/a |
+| 43 | Docs: services/auto-start section, log table (journal rows), Part 3/4 listings for autostart, lessons, tracker | | this commit |
+
 ## Current state snapshot (2026-12-04)
 
 | Item | VM3 `devops_VM3` 192.168.70.131 | VM4 `devops_VM4` 192.168.70.132 |
@@ -2903,13 +3262,13 @@ GitLab (source of truth) and GitHub (public mirror). Times are lab-local.
 | Redo | 3 × 200 MB online groups + 4 × 200 MB standby redo logs, **THREAD 1** after `/dr-prep` | same |
 | FRA | `db_recovery_file_dest_size=10G`, 16.1% used | 10G, 13.9% used |
 | DG params | `log_archive_config=DG_CONFIG=(orcl_p,orcl_s)`; `log_archive_dest_2` **set by the broker**: `service="ORCL_S" ASYNC NOAFFIRM … valid_for=(online_logfile,all_roles)`; `fal_server` cleared by the broker; `standby_file_management=AUTO`; `dg_broker_start=TRUE` | `fal_server=ORCL_P`; `log_archive_dest_2` empty (gets set on role change) |
-| Broker | `orcl_dg`, MaxPerformance, **SUCCESS**, Fast-Start Failover disabled; switchover tested both ways | |
+| Broker | `orcl_dg`, MaxPerformance, **SUCCESS**, Fast-Start Failover disabled; switchover ×4, forced failover + reinstate drill passed | |
 | Flashback Database | **ON** (since `/dr-prep`, 2026-12-04) | **ON** |
 | Listener | `LISTENER` on 192.168.70.131:1521; static `orcl_p`, `orcl_p_DGMGRL`; dynamic registration via `LISTENER_ORCL` | 192.168.70.132:1521; static `orcl_s`, `orcl_s_DGMGRL`; dynamic registration **fixed 2026-12-04** |
 | Role-based services | `orcl_rw` (CDB), `orclpdb1_rw` (PDB): **running only on the current primary** | defined, started automatically when it becomes primary |
-| Services | uvicorn :8001 (`setsid nohup .venv/bin/uvicorn …`); Swagger `http://192.168.70.131:8001/api/docs` | n/a |
+| Services | `oracle-dg-api.service` (uvicorn :8001, systemd); Swagger `http://192.168.70.131:8001/api/docs` | n/a |
 | Controller toolchain | Python 3.9.6 venv, ansible-core 2.13.13, ansible.posix 1.6.2, FastAPI 0.109.0 | n/a |
-| Not yet | Instances/listener are **not** set to auto-start on reboot (no systemd unit / `oratab` `Y`); after a VM reboot, start the listener and `startup` (VM3) / `startup mount` (VM4) by hand | same |
+| Auto-start | `oracle-dg.service` enabled: role-aware (primary OPEN, standby MOUNT); verified by reboot as standby | `oracle-dg.service` enabled; verified by reboot as primary |
 
 ## Lessons learned
 
@@ -3038,6 +3397,48 @@ refer to "Bugs fixed" above.
   (`failed at splitting arguments`). Avoid backslash-quote in SQL there
   (`ESCAPE ''` → use an `IN (…)` list).
 
+### OS auto-start / systemd (2026-12-04)
+- **Start a Data Guard database by role, not blindly.** `STARTUP` would
+  open a physical standby read-only, which is **Active Data Guard (a
+  separate licence)**. The script mounts, reads `database_role`, and opens
+  only a primary. The broker restarts redo apply on a mounted standby by
+  itself (seen: about 25 s after mount).
+- **An old primary that was failed over from must not open**: the broker
+  blocks it (ORA-16649). The start script logs that instead of failing, and
+  `/reinstate` brings it back.
+- **systemd ignores `/etc/security/limits.d`.** The preinstall RPM's limits
+  don't apply to a service, so set `LimitNOFILE` / `LimitNPROC` /
+  `LimitSTACK` / `LimitMEMLOCK` in the unit.
+- `Type=oneshot` + `RemainAfterExit=yes`, and **start the unit once after
+  enabling it.** Only an "active" unit gets its `ExecStop` (clean `SHUTDOWN
+  IMMEDIATE`) at reboot; otherwise the instance is simply killed.
+- `RequiresMountsFor=/u01 /opt/oracle`, so the unit waits for the data disk
+  and the bind mount.
+- The RPM ships `/etc/init.d/oracledb_ORCLCDB-19c`. It's for Oracle's
+  sample `ORCLCDB` database; don't enable it for your own database.
+- **Never (re)start the API's own service from a playbook run through the
+  API.** Playbooks are children of uvicorn. Hence a CLI-only playbook and
+  `manage_api_service=false` by default.
+- `pgrep -c -f "[a]nsible-playbook"` inside a command that also contains
+  `ansible-playbook` counts itself (same trap as the `pkill` one).
+
+### Forced failover drill (2026-12-04)
+- **Real RPO with ASYNC was zero here.** A row committed seconds before
+  `SHUTDOWN ABORT`, with no log switch, survived: real-time redo transport
+  writes into the standby's SRLs continuously. ASYNC loses data only if the
+  network or standby is behind at crash time. Check `transport lag` first.
+- **Real timings:** failover 40 s; reinstate 70 s; switchover 60–160 s
+  (after the listener fix); VM reboot to DB OPEN or MOUNT in about 1 min.
+- **Flashback made reinstate a 70 s API call** instead of a full RMAN
+  re-duplication. Turn it on while healthy.
+- **Sequence/identity gaps after failover are normal**: the cached values
+  (default cache 20) are lost with the crashed instance (ids went 2 → 21).
+  Gaps, never duplicates.
+- The split-brain probe's `ORA-01034 ORACLE not available` is the "safe to
+  fail over" signal. `PARTNER=PRIMARY/READ WRITE` is the refuse signal.
+- After the failover, role-based services and SQL Developer DG1/DG2
+  followed the new primary automatically, including after its reboot.
+
 ### Ansible
 - `include_role`/`include_tasks` + `--tags` is unreliable here, so add
   **dedicated playbooks** for partial runs (`prep.yml`) instead of tag
@@ -3096,11 +3497,11 @@ refer to "Bugs fixed" above.
 
 | # | Item | Status | Notes |
 |---|---|---|---|
-| 1 | Set the `oracle` OS password on VM3/VM4 | ☐ open | `sudo passwd oracle` on each, or `POST /deploy/prep` (role fixed in `ae6c8d8`) when nothing else runs |
+| 1 | Set the `oracle` OS password on VM3/VM4 | ✅ done | set by the user; `passwd -S` = PS on both (2026-12-04) |
 | 2 | Pull MSSQL FastAPI fixes onto VM1 and restart its uvicorn | ☐ open | `c568a42`; VM1 currently off |
 | 3 | Consolidate the pending VMware snapshot on VM3/VM4 | ☐ open | Snapshot Manager → consolidate; not blocking |
-| 4 | Auto-start DB + listener on reboot | ☐ open | systemd unit or `dbstart` with `/etc/oratab` `Y`; standby must `startup mount` |
-| 5 | Switchover/failover endpoints + live drill | ◐ mostly done | endpoints built; **switchover tested both ways (3×)**, split-brain guard tested; **forced failover + reinstate drill not yet run** (procedure in the failover guide) |
+| 4 | Auto-start DB + listener (+ API) on reboot | ✅ done | `oracle-dg.service` (role-aware) both hosts, `oracle-dg-api.service` on VM3; verified by rebooting VM4 as primary and VM3 as standby |
+| 5 | Switchover/failover endpoints + live drill | ✅ done | switchover ×4, guard refusal, **forced failover (40 s) + reinstate (70 s) drill passed with zero data loss** |
 | 6 | Teardown / rewind / reset-baseline for the RPM install | ☐ open | `dnf remove oracle-database-ee-19c`, umount `/opt/oracle`, drop the fstab bind line, wipe `/u01/oracle`; keep `/u01/stage/*.rpm` |
 | 7 | Sync-rebuild of the standby | ☐ open | per `oracle-dataguard-sync-rebuild-implementation.md` |
 | 8 | Flashback Database on both sides | ✅ done | `/dr-prep` 2026-12-04 |
@@ -3108,4 +3509,6 @@ refer to "Bugs fixed" above.
 | 10 | Optional: try MaxAvailability (SYNC) | ☐ idea | `dg_protection_mode` var |
 | 11 | Optional: `/validate` via the API for a recorded run | ☐ optional | the same checks already ran inside `/dataguard` |
 | 12 | SQL Developer connections that survive switchover/failover | ✅ done | DG1/DG2 follow the primary (`orcl_rw`/`orclpdb1_rw`), DG3/DG4 host-bound with `UR=A`; verified both directions |
-| ✔ | VM resize, code, prep, primary, standby, broker, SQL Developer, dr-prep, switchover both ways | ✅ done | see the journal above |
+| 13 | Optional: Fast-Start Failover with an observer (automatic failover) | ☐ idea | needs a third place to run `dgmgrl` OBSERVER (e.g. VM1 or the Windows host) |
+| 14 | Optional: drop the drill table `system.dg_drill` in ORCLPDB1 | ☐ tidy | kept as evidence of the 2026-12-04 drill |
+| ✔ | VM resize, code, prep, primary, standby, broker, SQL Developer, dr-prep, switchover, failover + reinstate drill, auto-start | ✅ done | see the journal above |
