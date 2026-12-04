@@ -34,6 +34,7 @@
         - install_software.yml
         - listener.yml
         - primary_db.yml
+        - autostart.yml        # DB auto-start unit (API unit only via playbooks/autostart.yml)
       tags:
         - site
 

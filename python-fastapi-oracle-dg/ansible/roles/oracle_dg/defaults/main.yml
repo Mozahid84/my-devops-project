@@ -57,6 +57,13 @@ pdb_rw_service_name: "{{ oracle_pdb_name }}_rw"     # same, inside the PDB
 dg_protection_mode: "MaxPerformance"            # async, no dedicated network -- see design doc
 local_cert_relay_dir: "./backups/oracle_dg_relay"   # password file + tnsnames relay, same pattern as MSSQL AG certs
 
+# OS auto-start (autostart.yml)
+api_host: "vm3"                                  # controller host that runs the FastAPI service
+api_port: 8001
+api_user: "devops"
+api_project_dir: "/home/devops/devops/my-devops-project/python-fastapi-oracle-dg"
+manage_api_service: false                        # true only from playbooks/autostart.yml (CLI); never via the API itself
+
 # Extra packages on top of what oracle-database-preinstall-19c pulls in.
 oracle_required_packages:
   - unzip

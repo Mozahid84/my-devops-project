@@ -1,0 +1,93 @@
+#!/bin/bash
+# {{ ansible_managed | default('Managed by Ansible') }} -- oracle_dg role, autostart.yml
+#
+# Role-aware start/stop for this host's Oracle listener + database
+# ({{ (oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}, SID {{ oracle_sid }}). Called by systemd (oracle-dg.service) as the
+# oracle user; also safe to run by hand: `sudo -iu oracle /usr/local/bin/oracle-dg-ctl status`.
+#
+# start: listener up -> instance STARTUP MOUNT -> read the role from the
+#        controlfile -> OPEN only if PRIMARY. A physical standby stays
+#        MOUNTED (opening it read-only = Active Data Guard, separately
+#        licensed); the broker (dg_broker_start=TRUE) restarts redo apply.
+#        An old primary that was failed over FROM is blocked from opening by
+#        the broker (ORA-16649) -- that's logged, not treated as a failure;
+#        bring it back with POST /deploy/reinstate.
+# stop:  SHUTDOWN IMMEDIATE, then stop the listener.
+
+export ORACLE_BASE={{ oracle_base }}
+export ORACLE_HOME={{ oracle_home }}
+export ORACLE_SID={{ oracle_sid }}
+export PATH=$ORACLE_HOME/bin:$PATH
+LISTENER={{ listener_name }}
+
+log() { echo "oracle-dg-ctl: $*"; }
+
+sql() {  # run SQL as sysdba, print the result without headers
+  sqlplus -s / as sysdba <<EOF
+SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+$1
+EXIT;
+EOF
+}
+
+instance_status() { sql "SELECT status FROM v\$instance;" 2>/dev/null | grep -E '^(STARTED|MOUNTED|OPEN)' | head -1; }
+db_role()         { sql "SELECT database_role FROM v\$database;" | grep -E 'PRIMARY|STANDBY' | head -1 | xargs; }
+
+start_listener() {
+  if lsnrctl status "$LISTENER" >/dev/null 2>&1; then
+    log "listener $LISTENER already running"
+  else
+    lsnrctl start "$LISTENER" >/dev/null && log "listener $LISTENER started"
+  fi
+}
+
+do_start() {
+  start_listener
+  case "$(instance_status)" in
+    OPEN|MOUNTED) log "instance already $(instance_status)";;
+    STARTED)      log "instance NOMOUNT -> mounting"; sql "ALTER DATABASE MOUNT;";;
+    *)            log "starting instance MOUNT"; sql "STARTUP MOUNT;" >/dev/null;;
+  esac
+  role=$(db_role)
+  log "database role: ${role:-unknown}"
+  if [ "$role" = "PRIMARY" ] && [ "$(instance_status)" = "MOUNTED" ]; then
+    out=$(sql "ALTER DATABASE OPEN;")
+    if echo "$out" | grep -q 'ORA-16649'; then
+      log "OPEN blocked by the broker (ORA-16649): this database was failed over from -- needs REINSTATE"
+    elif echo "$out" | grep -q 'ORA-'; then
+      log "OPEN failed: $out"
+    else
+      log "database opened (PDBs follow their saved state; rw services start via trigger)"
+    fi
+  elif [ "$role" = "PHYSICAL STANDBY" ]; then
+    # The broker normally restarts MRP within a minute; make sure.
+    for i in $(seq 1 18); do
+      n=$(sql "SELECT COUNT(*) FROM v\$managed_standby WHERE process LIKE 'MRP%';" | xargs)
+      [ "${n:-0}" -ge 1 ] && { log "redo apply (MRP) running"; break; }
+      sleep 5
+    done
+    [ "${n:-0}" -ge 1 ] || log "WARNING: MRP not running after 90 s -- check: dgmgrl / \"show database $(sql "SELECT db_unique_name FROM v\$database;" | xargs)\""
+  fi
+  sql "ALTER SYSTEM REGISTER;" >/dev/null 2>&1
+  log "status: $(instance_status) / ${role:-unknown}"
+  return 0
+}
+
+do_stop() {
+  if [ -n "$(instance_status)" ]; then
+    log "SHUTDOWN IMMEDIATE"; sql "SHUTDOWN IMMEDIATE;" >/dev/null
+  else
+    log "instance not running"
+  fi
+  lsnrctl stop "$LISTENER" >/dev/null 2>&1 && log "listener stopped"
+  return 0
+}
+
+case "$1" in
+  start)  do_start ;;
+  stop)   do_stop ;;
+  status) echo "listener: $(lsnrctl status "$LISTENER" >/dev/null 2>&1 && echo up || echo down)"
+          echo "instance: $(instance_status || true)"
+          [ -n "$(instance_status)" ] && echo "role: $(db_role)" ;;
+  *)      echo "usage: $0 {start|stop|status}"; exit 2 ;;
+esac

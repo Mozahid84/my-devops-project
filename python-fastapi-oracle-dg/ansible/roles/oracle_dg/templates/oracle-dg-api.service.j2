@@ -1,0 +1,20 @@
+# {{ ansible_managed | default('Managed by Ansible') }} -- oracle_dg role, autostart.yml
+# The FastAPI controller (Swagger on :{{ api_port }}) on the controller host.
+[Unit]
+Description=Oracle Data Guard FastAPI controller (uvicorn :{{ api_port }})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ api_user }}
+WorkingDirectory={{ api_project_dir }}
+ExecStart={{ api_project_dir }}/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port {{ api_port }}
+Restart=on-failure
+RestartSec=5
+# Ansible runs are children of this process: give playbooks time to finish on stop
+TimeoutStopSec=120
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

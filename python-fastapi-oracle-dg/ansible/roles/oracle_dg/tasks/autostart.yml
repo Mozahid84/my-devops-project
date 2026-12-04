@@ -1,0 +1,95 @@
+---
+# OS-side auto-start after a VM reboot (both hosts):
+#   /usr/local/bin/oracle-dg-ctl   role-aware start/stop/status script
+#   oracle-dg.service              systemd unit: listener + DB, enabled at boot
+# and, on the controller host only (VM3):
+#   oracle-dg-api.service          the FastAPI/uvicorn controller
+#
+# Enabling + starting oracle-dg.service on a running DB is safe: the script
+# sees the instance already up and only (re)registers it. Starting it marks
+# the unit "active", which is what makes systemd run ExecStop (SHUTDOWN
+# IMMEDIATE) on a clean reboot instead of killing the instance.
+#
+# The RPM's own /etc/init.d/oracledb_ORCLCDB-19c is for Oracle's sample
+# ORCLCDB database (configure/delete); it is NOT used for this database.
+#
+# Run from the CLI on VM3, NOT via the API: (re)starting oracle-dg-api.service
+# would kill the uvicorn process that is running the playbook.
+
+- name: Install the role-aware control script
+  template:
+    src: oracle-dg-ctl.sh.j2
+    dest: /usr/local/bin/oracle-dg-ctl
+    owner: root
+    group: "{{ oracle_group }}"
+    mode: '0755'
+  tags: [autostart]
+
+- name: Install the oracle-dg systemd unit
+  template:
+    src: oracle-dg.service.j2
+    dest: /etc/systemd/system/oracle-dg.service
+    mode: '0644'
+  register: dg_unit
+  tags: [autostart]
+
+- name: Mark this database in /etc/oratab (N = not managed by dbstart; systemd does it)
+  lineinfile:
+    path: /etc/oratab
+    regexp: '^{{ oracle_sid }}:'
+    line: "{{ oracle_sid }}:{{ oracle_home }}:N"
+    create: yes
+    owner: "{{ oracle_user }}"
+    group: "{{ oracle_group }}"
+    mode: '0664'
+  tags: [autostart]
+
+- name: Enable and start oracle-dg (no-op for an already running database)
+  systemd:
+    name: oracle-dg.service
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  tags: [autostart]
+
+- name: Install the API unit (controller host only)
+  template:
+    src: oracle-dg-api.service.j2
+    dest: /etc/systemd/system/oracle-dg-api.service
+    mode: '0644'
+  when: inventory_hostname == api_host and (manage_api_service | bool)
+  tags: [autostart, api]
+
+# A uvicorn started by hand (setsid nohup) would hold port 8001 and make the
+# unit fail; stop it only if it isn't the unit's own process.
+- name: Stop a hand-started uvicorn before handing over to systemd
+  shell: |
+    if ! systemctl is-active -q oracle-dg-api.service; then
+      pkill -f "[u]vicorn app.main:app --host 0.0.0.0 --port {{ api_port }}" && echo STOPPED || true
+    fi
+  register: manual_uvicorn
+  changed_when: "'STOPPED' in manual_uvicorn.stdout"
+  when: inventory_hostname == api_host and (manage_api_service | bool)
+  tags: [autostart, api]
+
+- name: Enable and start the API unit
+  systemd:
+    name: oracle-dg-api.service
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  when: inventory_hostname == api_host and (manage_api_service | bool)
+  tags: [autostart, api]
+
+- name: Show the control script's view
+  become: yes
+  become_user: "{{ oracle_user }}"
+  command: /usr/local/bin/oracle-dg-ctl status
+  register: ctl_status
+  changed_when: false
+  tags: [autostart]
+
+- name: Display auto-start status
+  debug:
+    msg: "{{ inventory_hostname }}: {{ ctl_status.stdout_lines }} | oracle-dg enabled{{ ' | oracle-dg-api enabled' if inventory_hostname == api_host else '' }}"
+  tags: [autostart]

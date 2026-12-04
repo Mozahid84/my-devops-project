@@ -1,0 +1,27 @@
+# {{ ansible_managed | default('Managed by Ansible') }} -- oracle_dg role, autostart.yml
+[Unit]
+Description=Oracle 19c listener + database {{ (oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }} (role-aware: primary OPEN, standby MOUNT)
+After=network-online.target local-fs.target
+Wants=network-online.target
+# /u01 (data disk) and /opt/oracle (bind mount of /u01/oracle) must be there first
+RequiresMountsFor={{ u01_mount }} {{ oracle_base }}
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User={{ oracle_user }}
+Group={{ oracle_group }}
+ExecStart=/usr/local/bin/oracle-dg-ctl start
+ExecStop=/usr/local/bin/oracle-dg-ctl stop
+TimeoutStartSec=900
+TimeoutStopSec=600
+# systemd does NOT apply /etc/security/limits.d (pam_limits) to services --
+# give the instance the oracle-database-preinstall-19c limits explicitly.
+LimitNOFILE=65536
+LimitNPROC=16384
+LimitSTACK=33554432
+LimitMEMLOCK=infinity
+LimitCORE=infinity
+
+[Install]
+WantedBy=multi-user.target

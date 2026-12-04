@@ -1,0 +1,19 @@
+---
+# OS-side auto-start after reboot: oracle-dg.service on both hosts (role-aware
+# listener + DB start/stop) and oracle-dg-api.service (uvicorn) on the
+# controller. Run from the CLI on VM3 -- NOT through the API (it restarts the
+# API process):
+#   cd ~/devops/my-devops-project/python-fastapi-oracle-dg
+#   .venv/bin/ansible-playbook ansible/playbooks/autostart.yml
+- name: Enable OS auto-start for Oracle (and the API on the controller)
+  hosts: oracle_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run autostart tasks
+      include_role:
+        name: oracle_dg
+        tasks_from: autostart.yml
+      vars:
+        manage_api_service: true
