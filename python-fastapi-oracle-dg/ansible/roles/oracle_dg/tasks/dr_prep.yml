@@ -24,7 +24,10 @@
   shell: |
     {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
     SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
-    SELECT database_role || '|' || flashback_on FROM v$database;
+    SELECT d.database_role || '|' || d.flashback_on
+           || '|' || (SELECT COUNT(*) FROM v$standby_log WHERE thread# = 0 AND status = 'UNASSIGNED')
+           || '|' || (SELECT COUNT(*) FROM v$standby_log WHERE thread# = 1)
+    FROM v$database d;
     EXIT;
     EOF
   environment: &oracle_env
@@ -33,16 +36,28 @@
     ORACLE_SID: "{{ oracle_sid }}"
   register: dr_state
   changed_when: false
-  failed_when: "'|' not in dr_state.stdout"
+  failed_when: "dr_state.stdout.count('|') != 3"
   tags: [dr_prep]
 
-- name: Record live role and flashback status
+# dr_state.stdout = "ROLE|FLASHBACK|THREAD0_SRLS|THREAD1_SRLS".
+# Flashback is tested on the raw string, not via set_fact: set_fact turned
+# "YES" into boolean True, so `my_flashback != 'YES'` was always true and
+# FLASHBACK ON reran (ORA-38713) on a database that already had it (seen live
+# 2026-12-04). Counts are cast with |int.
+- name: Record live role and what still needs doing
   set_fact:
     my_live_role: "{{ (dr_state.stdout | trim).split('|')[0] }}"
-    my_flashback: "{{ (dr_state.stdout | trim).split('|')[1] }}"
+    srl_thread0: "{{ (dr_state.stdout | trim).split('|')[2] | int }}"
+    srl_thread1: "{{ (dr_state.stdout | trim).split('|')[3] | int }}"
   tags: [dr_prep]
 
+# Only enter maintenance (which pauses apply on the standby) when something
+# is actually missing, so a rerun is a true no-op.
 - name: SRL + flashback maintenance (apply paused on the standby)
+  when: >-
+    dr_state.stdout is not search('^[^|]*[|]YES[|]')
+    or (srl_thread0 | int) > 0
+    or (srl_thread1 | int) < (standby_redo_log_count | int)
   block:
     # Broker state changes issued on a standby are FORWARDED to the primary.
     # With OS auth ("/") the change went through but dgmgrl printed only
@@ -126,7 +141,9 @@
         EXIT;
         EOF
       environment: *oracle_env
-      when: my_flashback != 'YES'
+      register: flashback_on
+      failed_when: flashback_on.rc != 0 and 'ORA-38713' not in flashback_on.stdout   # ORA-38713 = already on
+      when: dr_state.stdout is not search('[|]YES\s*$')
 
   always:
     - name: Restore standby_file_management=AUTO on the standby
