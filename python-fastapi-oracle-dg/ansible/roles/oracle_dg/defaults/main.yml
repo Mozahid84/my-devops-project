@@ -52,6 +52,8 @@ db_total_memory_mb: 1536                        # SGA+PGA; minimum-resource lab 
 standby_redo_log_count: 4                       # primary's own log count + 1, standard DG sizing rule
 
 dg_config_name: "orcl_dg"
+rw_service_name: "{{ db_name }}_rw"                 # CDB service that runs only on the current primary (rw_service.yml)
+pdb_rw_service_name: "{{ oracle_pdb_name }}_rw"     # same, inside the PDB
 dg_protection_mode: "MaxPerformance"            # async, no dedicated network -- see design doc
 local_cert_relay_dir: "./backups/oracle_dg_relay"   # password file + tnsnames relay, same pattern as MSSQL AG certs
 

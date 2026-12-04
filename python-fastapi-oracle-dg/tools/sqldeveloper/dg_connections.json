@@ -1,18 +1,58 @@
 {
   "connections": [
     {
-      "name": "DG1 - VM3 PRIMARY orcl_p (CDB, SYSDBA)",
+      "name": "DG1 - PRIMARY CDB (orcl_rw, follows switchover-failover)",
       "type": "jdbc",
       "info": {
-        "ConnName": "DG1 - VM3 PRIMARY orcl_p (CDB, SYSDBA)",
+        "ConnName": "DG1 - PRIMARY CDB (orcl_rw, follows switchover-failover)",
         "RaptorConnectionType": "Oracle",
-        "OracleConnectionType": "BASIC",
+        "OracleConnectionType": "ADVANCED",
+        "subtype": "oraJDBC",
+        "driver": "oracle.jdbc.OracleDriver",
+        "hostname": "192.168.70.131",
+        "port": "1521",
+        "serviceName": "orcl_rw",
+        "customUrl": "jdbc:oracle:thin:@(DESCRIPTION=(CONNECT_TIMEOUT=5)(TRANSPORT_CONNECT_TIMEOUT=3)(RETRY_COUNT=2)(FAILOVER=on)(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.70.131)(PORT=1521))(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.70.132)(PORT=1521)))(CONNECT_DATA=(SERVER=DEDICATED)(SERVICE_NAME=orcl_rw)))",
+        "user": "sys",
+        "role": "SYSDBA",
+        "SavePassword": "false",
+        "OS_AUTHENTICATION": "false",
+        "KERBEROS_AUTHENTICATION": "false"
+      }
+    },
+    {
+      "name": "DG2 - PRIMARY PDB (orclpdb1_rw, follows switchover-failover)",
+      "type": "jdbc",
+      "info": {
+        "ConnName": "DG2 - PRIMARY PDB (orclpdb1_rw, follows switchover-failover)",
+        "RaptorConnectionType": "Oracle",
+        "OracleConnectionType": "ADVANCED",
+        "subtype": "oraJDBC",
+        "driver": "oracle.jdbc.OracleDriver",
+        "hostname": "192.168.70.131",
+        "port": "1521",
+        "serviceName": "orclpdb1_rw",
+        "customUrl": "jdbc:oracle:thin:@(DESCRIPTION=(CONNECT_TIMEOUT=5)(TRANSPORT_CONNECT_TIMEOUT=3)(RETRY_COUNT=2)(FAILOVER=on)(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.70.131)(PORT=1521))(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.70.132)(PORT=1521)))(CONNECT_DATA=(SERVER=DEDICATED)(SERVICE_NAME=orclpdb1_rw)))",
+        "user": "sys",
+        "role": "SYSDBA",
+        "SavePassword": "false",
+        "OS_AUTHENTICATION": "false",
+        "KERBEROS_AUTHENTICATION": "false"
+      }
+    },
+    {
+      "name": "DG3 - VM3 host orcl_p (primary or standby)",
+      "type": "jdbc",
+      "info": {
+        "ConnName": "DG3 - VM3 host orcl_p (primary or standby)",
+        "RaptorConnectionType": "Oracle",
+        "OracleConnectionType": "ADVANCED",
         "subtype": "oraJDBC",
         "driver": "oracle.jdbc.OracleDriver",
         "hostname": "192.168.70.131",
         "port": "1521",
         "serviceName": "orcl_p",
-        "customUrl": "jdbc:oracle:thin:@//192.168.70.131:1521/orcl_p",
+        "customUrl": "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.70.131)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=orcl_p)(UR=A)))",
         "user": "sys",
         "role": "SYSDBA",
         "SavePassword": "false",
@@ -21,30 +61,10 @@
       }
     },
     {
-      "name": "DG2 - VM3 PRIMARY orclpdb1 (PDB, SYSDBA)",
+      "name": "DG4 - VM4 host orcl_s (primary or standby)",
       "type": "jdbc",
       "info": {
-        "ConnName": "DG2 - VM3 PRIMARY orclpdb1 (PDB, SYSDBA)",
-        "RaptorConnectionType": "Oracle",
-        "OracleConnectionType": "BASIC",
-        "subtype": "oraJDBC",
-        "driver": "oracle.jdbc.OracleDriver",
-        "hostname": "192.168.70.131",
-        "port": "1521",
-        "serviceName": "orclpdb1",
-        "customUrl": "jdbc:oracle:thin:@//192.168.70.131:1521/orclpdb1",
-        "user": "sys",
-        "role": "SYSDBA",
-        "SavePassword": "false",
-        "OS_AUTHENTICATION": "false",
-        "KERBEROS_AUTHENTICATION": "false"
-      }
-    },
-    {
-      "name": "DG3 - VM4 STANDBY orcl_s (MOUNTED, SYSDBA)",
-      "type": "jdbc",
-      "info": {
-        "ConnName": "DG3 - VM4 STANDBY orcl_s (MOUNTED, SYSDBA)",
+        "ConnName": "DG4 - VM4 host orcl_s (primary or standby)",
         "RaptorConnectionType": "Oracle",
         "OracleConnectionType": "ADVANCED",
         "subtype": "oraJDBC",

@@ -17,3 +17,16 @@
       (UR = A)
     )
   )
+
+# Follows the primary: lists both hosts, but the {{ rw_service_name }} service only
+# runs on whichever database is currently PRIMARY (rw_service.yml).
+{{ rw_service_name | upper }} =
+  (DESCRIPTION =
+    (CONNECT_TIMEOUT = 5)(TRANSPORT_CONNECT_TIMEOUT = 3)(RETRY_COUNT = 2)
+    (FAILOVER = on)
+    (ADDRESS_LIST =
+      (ADDRESS = (PROTOCOL = TCP)(HOST = {{ hostvars['vm3'].ansible_host }})(PORT = {{ listener_port }}))
+      (ADDRESS = (PROTOCOL = TCP)(HOST = {{ hostvars['vm4'].ansible_host }})(PORT = {{ listener_port }}))
+    )
+    (CONNECT_DATA = (SERVER = DEDICATED)(SERVICE_NAME = {{ rw_service_name }}))
+  )

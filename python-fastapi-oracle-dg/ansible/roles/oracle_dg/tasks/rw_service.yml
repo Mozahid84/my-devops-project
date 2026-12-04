@@ -1,0 +1,121 @@
+---
+# Role-based "read-write" services that follow the primary.
+#   {{ rw_service_name }}      in CDB$ROOT  (e.g. orcl_rw)
+#   {{ pdb_rw_service_name }}  in the PDB   (e.g. orclpdb1_rw)
+# They run ONLY on whichever database is currently PRIMARY, so a client
+# connect string that lists BOTH hosts (FAILOVER=on) always lands on the
+# primary, before and after a switchover or failover. No static listener
+# entries for these names: if the standby's listener statically knew them,
+# connections could land on the mounted standby.
+#
+# Runs only where the live role is PRIMARY. The services, triggers and
+# PDB saved state are dictionary objects, so redo carries them to the standby
+# and they're already there when it becomes primary.
+
+- name: Read the live role
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT 'ROLE=' || database_role FROM v$database;
+    EXIT;
+    EOF
+  environment: &oracle_env
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  register: rw_role
+  changed_when: false
+  tags: [rw_service]
+
+- name: Create the role-based services, triggers and PDB saved state (primary only)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    WHENEVER SQLERROR EXIT FAILURE
+    SET SERVEROUTPUT ON FEEDBACK OFF
+    -- CDB root service (ORA-44303 = already exists)
+    BEGIN
+      DBMS_SERVICE.CREATE_SERVICE(service_name => '{{ rw_service_name }}', network_name => '{{ rw_service_name }}');
+      DBMS_OUTPUT.PUT_LINE('RW_CHANGED created {{ rw_service_name }}');
+    EXCEPTION WHEN OTHERS THEN IF SQLCODE != -44303 THEN RAISE; END IF;
+    END;
+    /
+    -- Start/stop by role, on open and on every role change. On a new primary
+    -- also open the PDBs (their own startup trigger then starts the PDB service).
+    CREATE OR REPLACE TRIGGER sys.dg_rw_service_startup AFTER STARTUP ON DATABASE
+    BEGIN
+      IF SYS_CONTEXT('USERENV', 'DATABASE_ROLE') = 'PRIMARY' THEN
+        DBMS_SERVICE.START_SERVICE('{{ rw_service_name }}');
+      END IF;
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+    /
+    CREATE OR REPLACE TRIGGER sys.dg_rw_service_rolechange AFTER DB_ROLE_CHANGE ON DATABASE
+    BEGIN
+      IF SYS_CONTEXT('USERENV', 'DATABASE_ROLE') = 'PRIMARY' THEN
+        BEGIN EXECUTE IMMEDIATE 'ALTER PLUGGABLE DATABASE ALL OPEN'; EXCEPTION WHEN OTHERS THEN NULL; END;
+        DBMS_SERVICE.START_SERVICE('{{ rw_service_name }}');
+      ELSE
+        DBMS_SERVICE.STOP_SERVICE('{{ rw_service_name }}');
+      END IF;
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+    /
+    -- Start it now (ORA-44305 = already running)
+    BEGIN DBMS_SERVICE.START_SERVICE('{{ rw_service_name }}');
+    EXCEPTION WHEN OTHERS THEN IF SQLCODE != -44305 THEN RAISE; END IF;
+    END;
+    /
+    -- PDB service + PDB-level startup trigger
+    ALTER SESSION SET CONTAINER = {{ oracle_pdb_name }};
+    BEGIN
+      DBMS_SERVICE.CREATE_SERVICE(service_name => '{{ pdb_rw_service_name }}', network_name => '{{ pdb_rw_service_name }}');
+      DBMS_OUTPUT.PUT_LINE('RW_CHANGED created {{ pdb_rw_service_name }}');
+    EXCEPTION WHEN OTHERS THEN IF SQLCODE != -44303 THEN RAISE; END IF;
+    END;
+    /
+    CREATE OR REPLACE TRIGGER sys.dg_rw_service_pdb_startup AFTER STARTUP ON DATABASE
+    BEGIN
+      IF SYS_CONTEXT('USERENV', 'DATABASE_ROLE') = 'PRIMARY' THEN
+        DBMS_SERVICE.START_SERVICE('{{ pdb_rw_service_name }}');
+      END IF;
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+    /
+    BEGIN DBMS_SERVICE.START_SERVICE('{{ pdb_rw_service_name }}');
+    EXCEPTION WHEN OTHERS THEN IF SQLCODE != -44305 THEN RAISE; END IF;
+    END;
+    /
+    ALTER SESSION SET CONTAINER = CDB$ROOT;
+    -- reopen the PDB automatically after any restart (saved state replicates too)
+    ALTER PLUGGABLE DATABASE {{ oracle_pdb_name }} SAVE STATE;
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: rw_setup
+  changed_when: "'RW_CHANGED' in rw_setup.stdout"
+  when: "'ROLE=PRIMARY' in rw_role.stdout"
+  tags: [rw_service]
+
+- name: Show which services the primary now offers
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF LINESIZE 300
+    SELECT 'active services: ' || LISTAGG(name, ',') WITHIN GROUP (ORDER BY name) FROM v$active_services WHERE name LIKE '%\_rw' ESCAPE '\';
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: rw_services
+  changed_when: false
+  when: "'ROLE=PRIMARY' in rw_role.stdout"
+  tags: [rw_service]
+
+- name: Display role-based services
+  debug:
+    msg: "{{ inventory_hostname }} {{ (rw_role.stdout | trim) }}: {{ (rw_services.stdout | default('standby -- services not started here (by design)')) | trim }}"
+  tags: [rw_service]

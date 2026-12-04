@@ -206,3 +206,9 @@
   debug:
     msg: "{{ my_db_unique_name }} ({{ my_live_role }}): {{ dr_result.stdout_lines | map('trim') | select | list }} | {{ srl_fix.stdout | default('') | trim }}"
   tags: [dr_prep]
+
+# Role-based services orcl_rw / orclpdb1_rw that run only on the current
+# primary, so SQL Developer / clients follow switchovers and failovers.
+- name: Role-based read-write services
+  include_tasks: rw_service.yml
+  tags: [dr_prep, rw_service]
