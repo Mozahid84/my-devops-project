@@ -44,15 +44,37 @@
 
 - name: SRL + flashback maintenance (apply paused on the standby)
   block:
+    # Broker state changes issued on a standby are FORWARDED to the primary.
+    # With OS auth ("/") the change went through but dgmgrl printed only
+    # "Connected" after ~45 s, with no "Succeeded" (seen live 2026-12-04). So
+    # connect with SYS + password, and judge by the outcome (MRP gone), not by
+    # the message text.
     - name: Pause redo apply on the standby (broker APPLY-OFF)
       become: yes
       become_user: "{{ oracle_user }}"
       shell: >-
-        {{ oracle_home }}/bin/dgmgrl -silent /
+        {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ my_db_unique_name | upper }}
         "EDIT DATABASE {{ my_db_unique_name }} SET STATE='APPLY-OFF'"
       environment: *oracle_env
       register: apply_off
-      failed_when: "'Succeeded' not in apply_off.stdout"
+      changed_when: true
+      when: my_live_role == 'PHYSICAL STANDBY'
+
+    - name: Wait until redo apply (MRP) has stopped
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: |
+        {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+        SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+        SELECT 'MRP=' || COUNT(*) FROM v$managed_standby WHERE process LIKE 'MRP%';
+        EXIT;
+        EOF
+      environment: *oracle_env
+      register: mrp_off
+      retries: 12
+      delay: 5
+      until: "'MRP=0' in mrp_off.stdout"
+      changed_when: false
       when: my_live_role == 'PHYSICAL STANDBY'
 
     - name: Recreate unassigned thread-0 standby redo logs as THREAD 1
@@ -123,11 +145,28 @@
       become: yes
       become_user: "{{ oracle_user }}"
       shell: >-
-        {{ oracle_home }}/bin/dgmgrl -silent /
+        {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ my_db_unique_name | upper }}
         "EDIT DATABASE {{ my_db_unique_name }} SET STATE='APPLY-ON'"
       environment: *oracle_env
       register: apply_on
-      failed_when: "'Succeeded' not in apply_on.stdout"
+      changed_when: true
+      when: my_live_role == 'PHYSICAL STANDBY'
+
+    - name: Wait until redo apply (MRP) is running again
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: |
+        {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+        SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+        SELECT 'MRP=' || COUNT(*) FROM v$managed_standby WHERE process LIKE 'MRP%';
+        EXIT;
+        EOF
+      environment: *oracle_env
+      register: mrp_on
+      retries: 12
+      delay: 5
+      until: "'MRP=1' in mrp_on.stdout"
+      changed_when: false
       when: my_live_role == 'PHYSICAL STANDBY'
   tags: [dr_prep]
 
