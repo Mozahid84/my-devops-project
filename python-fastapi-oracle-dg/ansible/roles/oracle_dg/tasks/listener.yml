@@ -68,13 +68,16 @@
     - listener
 
 # Make the instance (re)register its dynamic services (orcl_rw, PDB services,
-# ...) with the local listener now, instead of waiting for LREG's next cycle.
+# ...) with the local listener now. Re-setting local_listener to the same alias
+# forces the instance to re-resolve it: a running instance keeps a failed
+# lookup until then (vm4 only registered after this, 2026-12-04).
 # Harmless when the instance is down (rc ignored).
 - name: Force dynamic service registration with the listener
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
     {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    ALTER SYSTEM SET local_listener='LISTENER_{{ oracle_sid | upper }}' SCOPE=MEMORY;
     ALTER SYSTEM REGISTER;
     EXIT;
     EOF
