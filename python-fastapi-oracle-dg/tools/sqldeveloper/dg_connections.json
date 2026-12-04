@@ -1,0 +1,64 @@
+{
+  "connections": [
+    {
+      "name": "DG1 - VM3 PRIMARY orcl_p (CDB, SYSDBA)",
+      "type": "jdbc",
+      "info": {
+        "ConnName": "DG1 - VM3 PRIMARY orcl_p (CDB, SYSDBA)",
+        "RaptorConnectionType": "Oracle",
+        "OracleConnectionType": "BASIC",
+        "subtype": "oraJDBC",
+        "driver": "oracle.jdbc.OracleDriver",
+        "hostname": "192.168.70.131",
+        "port": "1521",
+        "serviceName": "orcl_p",
+        "customUrl": "jdbc:oracle:thin:@//192.168.70.131:1521/orcl_p",
+        "user": "sys",
+        "role": "SYSDBA",
+        "SavePassword": "false",
+        "OS_AUTHENTICATION": "false",
+        "KERBEROS_AUTHENTICATION": "false"
+      }
+    },
+    {
+      "name": "DG2 - VM3 PRIMARY orclpdb1 (PDB, SYSDBA)",
+      "type": "jdbc",
+      "info": {
+        "ConnName": "DG2 - VM3 PRIMARY orclpdb1 (PDB, SYSDBA)",
+        "RaptorConnectionType": "Oracle",
+        "OracleConnectionType": "BASIC",
+        "subtype": "oraJDBC",
+        "driver": "oracle.jdbc.OracleDriver",
+        "hostname": "192.168.70.131",
+        "port": "1521",
+        "serviceName": "orclpdb1",
+        "customUrl": "jdbc:oracle:thin:@//192.168.70.131:1521/orclpdb1",
+        "user": "sys",
+        "role": "SYSDBA",
+        "SavePassword": "false",
+        "OS_AUTHENTICATION": "false",
+        "KERBEROS_AUTHENTICATION": "false"
+      }
+    },
+    {
+      "name": "DG3 - VM4 STANDBY orcl_s (MOUNTED, SYSDBA)",
+      "type": "jdbc",
+      "info": {
+        "ConnName": "DG3 - VM4 STANDBY orcl_s (MOUNTED, SYSDBA)",
+        "RaptorConnectionType": "Oracle",
+        "OracleConnectionType": "ADVANCED",
+        "subtype": "oraJDBC",
+        "driver": "oracle.jdbc.OracleDriver",
+        "hostname": "192.168.70.132",
+        "port": "1521",
+        "serviceName": "orcl_s",
+        "customUrl": "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.70.132)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=orcl_s)(UR=A)))",
+        "user": "sys",
+        "role": "SYSDBA",
+        "SavePassword": "false",
+        "OS_AUTHENTICATION": "false",
+        "KERBEROS_AUTHENTICATION": "false"
+      }
+    }
+  ]
+}

@@ -13,9 +13,9 @@
 > `python-fastapi-oracle-dg/` and every listing in Parts 3–5 is that code.
 > **Prep and software install are live-tested**: `prep.yml` (OS prep plus
 > the Oracle RPM install) ran clean on `devops_VM3` and `devops_VM4`, and a
-> rerun reported `changed=0`. Primary DB creation (`site.yml`), standby
-> duplication (`standby.yml`) and the broker (`dataguard.yml`) are written
-> and syntax-checked but **not yet run**. Several bugs in the original plan
+> rerun reported `changed=0`. **The whole build is now live-tested**: the primary
+> DB (`site.yml`), standby duplication (`standby.yml`) and the broker
+> (`dataguard.yml`) ran 2026-11-29 → 2026-12-03, and the broker reports `SUCCESS`. Several bugs in the original plan
 > were fixed before the first run (see
 > [Changes from the original plan](#changes-from-the-original-plan)), but
 > treat the first run of those phases as the real test, as the MSSQL build was.
@@ -2465,6 +2465,46 @@ SELECT sid, opname, ROUND(sofar/totalwork*100,1) pct, time_remaining secs_left
 FROM v$session_longops WHERE totalwork > 0 AND sofar < totalwork;
 ```
 
+## Visualizing it in Oracle SQL Developer (Windows host)
+
+Files: `python-fastapi-oracle-dg/tools/sqldeveloper/`.
+- `dg_connections.json`: three SQL Developer connections (no passwords
+  stored).
+- `dg_status.sql`: a Data Guard status worksheet.
+
+Tested 2026-12-04 from the Windows host with SQL Developer 26.2's bundled
+JDBC driver (`ojdbc11.jar`). All three connections worked, and all nine
+worksheet queries ran on both the primary and the mounted standby. VMware
+NAT lets the host reach `192.168.70.131/132:1521`; `prep.yml` opened 1521 in
+firewalld.
+
+| Connection | Target | Connect string | Notes |
+|---|---|---|---|
+| `DG1 - VM3 PRIMARY orcl_p (CDB, SYSDBA)` | VM3 CDB root | `//192.168.70.131:1521/orcl_p` | full browsing |
+| `DG2 - VM3 PRIMARY orclpdb1 (PDB, SYSDBA)` | VM3 pluggable DB | `//192.168.70.131:1521/orclpdb1` | where application schemas would live |
+| `DG3 - VM4 STANDBY orcl_s (MOUNTED, SYSDBA)` | VM4 standby | `(DESCRIPTION=…(SERVICE_NAME=orcl_s)(UR=A))` | `UR=A` is required. A MOUNTED instance's service is "blocked" for normal connects. Only `v$` views work (`dba_*` → ORA-01219), so the schema tree stays empty. That's expected. |
+
+All three use user `sys` with role `SYSDBA`. The password is `ORACLE_PWD`
+(see "Lab credentials" above). Leave **Save Password** unticked, or tick it
+locally; it's stored only in your SQL Developer profile.
+
+**Import:** View → Connections. Right-click the **Connections** node →
+**Import Connections…** → pick `dg_connections.json` → Next/Finish. Double-click
+a connection and enter the password when prompted.
+
+**Look at Data Guard:**
+1. Open `dg_status.sql` (File → Open), choose `DG1` in the worksheet's
+   connection drop-down (top right), and press **F5** (Run Script). Then
+   switch to `DG3` and press F5 again. It shows role and open mode, DG
+   members, broker config, transport destinations, lag, DG processes
+   (TTnn/LGWR shipping on the primary, RFS/MRP0 on the standby), the last
+   archived logs with `APPLIED`, standby redo logs, and recent DG messages.
+2. Watch redo move: in a `DG1` worksheet run `ALTER SYSTEM SWITCH LOGFILE;`,
+   then rerun sections 5–7 on `DG3`. A new `sequence#` shows `APPLIED = YES`
+   within seconds.
+3. Also useful: **View → DBA** (add `DG1`) for the storage, parameter and
+   session panels, and **Tools → Real Time SQL Monitor** on `DG1`.
+
 ## Changes from the original plan
 
 These are the fixes made while turning the plan into running code on
@@ -2588,7 +2628,10 @@ These are the fixes made while turning the plan into running code on
 | 2026-11-29 | `POST /deploy/install` attempt 2 (after fix 14) | ⚠️ double-click → two runs (fix 16); one `dbca` died (DBT-50000, fix 17), the other carried on: listener up, `dbca` 46% at 11:3x |
 | 2026-11-29 | …same run, finished 11:38 | ✅ `site.yml` (`p=47491`): dbca 100% at 11:38:13 (`orcl_p`, SID `orcl`), 4 standby redo log groups, DG params, `orapworcl` relayed; recap vm3 `ok=37 changed=7 failed=0`, vm4 `failed=0` |
 | 2026-12-03 | `POST /deploy/standby` | ✅ 09:43→09:46 (3 min): `standby_prep` (NOMOUNT on VM4, `ORCL_S` reachable), RMAN active duplicate, MRP started; recap vm4 `ok=12 changed=7 failed=0`. Verified: VM3 `orcl_p PRIMARY READ WRITE`, VM4 `orcl_s PHYSICAL STANDBY MOUNTED`, MRP running, waiting for seq 7 (redo transport comes with the broker) |
-| next | `dataguard.yml` → `validate.yml` | not yet run |
+| 2026-12-03 | `POST /deploy/dataguard` | ✅ 10:10→10:14: broker config `orcl_dg` created and enabled, built-in validate asserted `SUCCESS`; vm3 `ok=13 failed=0` |
+| 2026-12-04 | Independent check | ✅ `dgmgrl SHOW CONFIGURATION`: `orcl_p` Primary, `orcl_s` Physical standby, MaxPerformance, **SUCCESS**; after `SWITCH LOGFILE` on the primary, VM4 MRP0 moved to the next sequence immediately; transport lag and apply lag `+00 00:00:00` |
+| 2026-12-04 | SQL Developer from the Windows host | ✅ all 3 connections + `dg_status.sql` verified with the bundled JDBC driver |
+| next | failover/switchover endpoints (`oracle-dataguard-failover-implementation.md`), teardown/rewind adapted for the RPM | not built yet |
 
 ## Still open
 
