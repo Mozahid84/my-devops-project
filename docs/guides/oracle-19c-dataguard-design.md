@@ -128,5 +128,10 @@ code, and live-run log:
 | Standby creation | RMAN `DUPLICATE ... FOR STANDBY FROM ACTIVE DATABASE` | Password file relayed vm3 → controller → vm4 |
 | Transport / protection | Broker-managed, `MaxPerformance` / `ASYNC` | No manual `log_archive_dest_2` (ORA-16698 with the 19c broker) |
 
-Build-sequence status: steps 1–2 (prepare hosts, install software) are
-**live-tested**. Steps 3–9 are written and syntax-checked but not yet run.
+Build-sequence status (2026-12-04): steps 1–8 are **live-tested**. Hosts
+prepared, software installed, primary created, archivelog/force logging,
+listener/tnsnames, standby via RMAN active duplicate, redo transport/apply,
+broker `orcl_dg` = `SUCCESS` with zero lag. Step 9 (switchover/failover
+readiness drills) is next. Full history, lessons learned and open items are
+at the end of
+[`oracle-fastapi-build-from-scratch.md`](oracle-fastapi-build-from-scratch.md#build-journal-chronological-with-commits).

@@ -9,16 +9,14 @@
 > broker (`dgmgrl`). It follows the phases laid out in
 > [`oracle-19c-dataguard-design.md`](oracle-19c-dataguard-design.md).
 >
-> **Status (2026-11-29):** the code below is real. It lives in
+> **Status (2026-12-04): built and healthy.** The code below is real; it lives in
 > `python-fastapi-oracle-dg/` and every listing in Parts 3–5 is that code.
-> **Prep and software install are live-tested**: `prep.yml` (OS prep plus
-> the Oracle RPM install) ran clean on `devops_VM3` and `devops_VM4`, and a
-> rerun reported `changed=0`. **The whole build is now live-tested**: the primary
-> DB (`site.yml`), standby duplication (`standby.yml`) and the broker
-> (`dataguard.yml`) ran 2026-11-29 → 2026-12-03, and the broker reports `SUCCESS`. Several bugs in the original plan
-> were fixed before the first run (see
-> [Changes from the original plan](#changes-from-the-original-plan)), but
-> treat the first run of those phases as the real test, as the MSSQL build was.
+> The full pipeline (`prep` → `install` → `standby` → `dataguard`) ran on
+> `devops_VM3`/`devops_VM4` between 2026-11-29 and 2026-12-03. The broker
+> reports `SUCCESS` with zero transport/apply lag. 21 bugs were found and
+> fixed on the way. See [Build journal](#build-journal-chronological-with-commits),
+> [Lessons learned](#lessons-learned) and [Open items](#open-items--tracker)
+> at the end for the full history and what's next.
 
 ## What you're building
 
@@ -2379,6 +2377,10 @@ vm4, and the broker configuration reporting `SUCCESS`.
 **If both VMs are still bare**, rerunning is identical to Part 7/8:
 `POST /deploy/full-dg` again.
 
+> **Live note:** run **one** mutating endpoint at a time. Since `81f83f6` a
+> second one gets HTTP 409 while another is queued/running (a Swagger
+> double-click once started two concurrent `dbca`s).
+
 **If Data Guard is already built and healthy**, calling `full-dg` again will
 **not** cleanly rebuild it: `primary_db.yml`'s `dbca -createDatabase` step is
 guarded by checking for an existing spfile, so it skips rather than erroring
@@ -2613,41 +2615,214 @@ These are the fixes made while turning the plan into running code on
     `source=app|ansible`, and the deployer writes task running, succeeded
     and failed lines to `app.log`.
 
-## Live run log
+## Build journal (chronological, with commits)
 
-| Date | Step | Result |
+Everything done for this lab, in order. Commit IDs are on `main` in
+GitLab (source of truth) and GitHub (public mirror). Times are lab-local.
+
+### 2026-11-29: repo, VMs, code, prep, primary database
+
+| # | What | Result / evidence | Commit |
+|---|---|---|---|
+| 1 | Fast-forwarded local `main` to `gitlab/main` (5 upstream MSSQL commits). One conflict in `python-fastapi-mssql/tests/test_api.py`: both sides appended a test, so both were kept. MSSQL tree then reset to exactly the GitLab version, as requested. | Up to date with `e27413d` | n/a |
+| 2 | Found VM3/VM4 via `vmrun list` (`D:\VMware VMs\devops_VM3\…`). IPs from `vmrun getGuestIPAddress`: `.131`/`.132`. Inventory: CentOS 8.5, 2 vCPU, 3 GB RAM, 18 GB root (13 GB free), no Oracle. Oracle 19c EE RPM found in the host's `Downloads` (2.7 GB); no zip. | | n/a |
+| 3 | Clean guest shutdown → `.vmx` backed up (`*.vmx.bak-20261129`) → `memsize = "4096"` → new 40 GB disk (`vmware-vdiskmanager -c -s 40GB -a lsilogic -t 1`, attached as `nvme0:1`) → power on → GPT + xfs labelled `u01`, `LABEL=u01 /u01 xfs` in fstab. | 3.7 GB visible RAM, 40 GB `/u01` on both | n/a |
+| 4 | Built `python-fastapi-oracle-dg/` by extracting every code block from this guide, then reworked it for the RPM, the VM3 controller and minimum resources. Fixed 13 latent bugs before the first run (fixes 1–13). 6 tests. | | `cae1793` |
+| 5 | CentOS 8 `dnf` failed (EOL mirrorlist): repos → `vault.centos.org` by hand, then in `prep.yml`. `ansible.posix` 2.x rejected by core 2.13 → pinned `<2.0`. | | `03feba4` |
+| 6 | Uploaded the RPM over SFTP straight to `/u01/stage` on both VMs (40–72 s each); `rpm -K` digests OK. VM3 controller set up: git, python39, key → VM4, clone (GitHub mirror; GitLab is private), venv, `ansible all -m ping` → both `pong`. | | n/a |
+| 7 | Added `prep.yml` + `POST /deploy/prep`. First run: `ok=27 changed=10 failed=0` per host. | `sqlplus -V` 19.3.0.0.0 on both | `3e5680b` |
+| 8 | Rerun showed `changed=2`: the bind-mount perms fight (fix 13). After the fix, `changed=0`. | idempotent | `556bc9c` |
+| 9 | Docs rewritten for RPM/VM3/min-resource; dropped stale `stage_software.yml` includes found while regenerating listings (fix 12). | | `8015b73` |
+| 10 | uvicorn on VM3 :8001. `ansible-playbook` not found (venv not activated) and `SSH_PASSWORD` attribute error (fix 15). Also the `pkill -f "uvicorn app.main"` self-kill pitfall (see Lessons → Operations). | Swagger reachable from the host | `579c9c0` |
+| 11 | `/install` attempt 1: `lsnrctl start` failed, `Message 1070 not found … TNS-12545` (fix 14). Listener started by hand with `ORACLE_HOME` set served `orcl_p` + `orcl_p_DGMGRL`, which proved `listener.ora` was fine. | | `857892e` |
+| 12 | `/install` attempt 2: Swagger double-click → two concurrent `site.yml` runs → second `dbca` died with `DBT-50000` (fixes 16, 17). The first run continued untouched. | | `81f83f6` |
+| 13 | That run finished 11:38: dbca 100% (`orcl_p`, SID `orcl`, CDB + `orclpdb1`), 4 SRL groups, DG params, password file relayed. `failed=0`. `/history` had marked all 4 runs `success`, though 3 failed; SYS password visible in `/status`; `/logs/latest` only showed `app.log` (fixes 18–20). | | `5cf395e` |
+| 14 | Same four FastAPI-layer fixes ported to `python-fastapi-mssql/` (plus its CHANGELOG/RUNBOOK). Its playbooks/roles were untouched. Not yet deployed to VM1. | MSSQL tests 12 passed | `c568a42` |
+
+### 2026-12-03: standby, broker, credentials
+
+| # | What | Result / evidence | Commit |
+|---|---|---|---|
+| 15 | `POST /deploy/standby`, 09:43→09:46 (3 min): NOMOUNT shell instance on VM4 reachable via `ORCL_S`; `DUPLICATE TARGET DATABASE FOR STANDBY FROM ACTIVE DATABASE`; MRP started. vm4 `ok=12 changed=7 failed=0`. | VM4 `orcl_s PHYSICAL STANDBY MOUNTED`, MRP0 waiting for seq 7 (no transport until the broker) | `a98c321` |
+| 16 | Found the `oracle` OS account locked (`!!`): preinstall RPM creates the user before `prep.yml`, so `update_password: on_create` never fired (fix 21). Setting it by hand from the automation was blocked by a permission guard, so it's still an open item. | | `ae6c8d8` |
+| 17 | Credentials/log docs: a commit containing literal passwords was blocked because **the GitHub mirror is public**. Doc now points at `ORACLE_PWD` in `.env` instead. | no new password lines pushed | `ae6c8d8` |
+| 18 | `POST /deploy/dataguard`, 10:10→10:14: `CREATE CONFIGURATION orcl_dg`, `ADD DATABASE orcl_s`, `ENABLE CONFIGURATION`, MaxPerformance; built-in validate asserted `SUCCESS`. vm3 `ok=13 failed=0`. | | `e8675d8` |
+
+### 2026-12-04: independent verification and SQL Developer
+
+| # | What | Result / evidence | Commit |
+|---|---|---|---|
+| 19 | `dgmgrl / "show configuration verbose"` on VM3 | `orcl_dg`: `orcl_p` Primary, `orcl_s` Physical standby, MaxPerformance, FSFO disabled, **SUCCESS** | n/a |
+| 20 | `ALTER SYSTEM SWITCH LOGFILE` on the primary (seq 9) → on VM4 | `MRP0 APPLYING_LOG seq 10`, transport lag and apply lag `+00 00:00:00` | n/a |
+| 21 | SQL Developer 26.2 on the Windows host: wrote `tools/sqldeveloper/dg_connections.json` (3 connections) + `dg_status.sql` (9 queries). Verified with SQL Developer's bundled JRE + `ojdbc11.jar` from the host: all 3 connections OK; all 9 queries OK on primary *and* mounted standby. | standby shows `MANAGED REAL TIME APPLY`, `APPLIED=YES` | `e8675d8` |
+
+## Current state snapshot (2026-12-04)
+
+| Item | VM3 `devops_VM3` 192.168.70.131 | VM4 `devops_VM4` 192.168.70.132 |
 |---|---|---|
-| 2026-11-29 | VM3/VM4: 3 → 4 GB RAM, +40 GB NVMe disk, `/u01` xfs by label | ✅ (see Prerequisites for the snapshot/consolidation gotcha) |
-| 2026-11-29 | CentOS 8 repos → vault | ✅ (bootstrap by hand, now also in `prep.yml`) |
-| 2026-11-29 | RPM uploaded to `/u01/stage` on both VMs, `rpm -K` digests OK | ✅ |
-| 2026-11-29 | VM3 controller: git, python3.9 venv, `pip install -r`, `ansible.posix` 1.6.2, pytest 6 passed, `ansible all -m ping` | ✅ |
-| 2026-11-29 | `ansible-playbook ansible/playbooks/prep.yml` | ✅ `ok=27 changed=10 failed=0` per host; rerun `changed=0` |
-| 2026-11-29 | Verified by hand: `sqlplus -V` = 19.3.0.0.0, `/opt/oracle` bind from `/u01/oracle`, 4 GB swap, SELinux permissive, THP `[never]`, oracle in dba/oper/backupdba/dgdba/kmdba/racdba | ✅ |
-| 2026-11-29 | uvicorn on VM3 :8001, Swagger at `http://192.168.70.131:8001/api/docs` | ✅ after fixes 15 (venv PATH, `SSH_PASSWORD`) |
-| 2026-11-29 | `POST /deploy/install` (`site.yml`) attempt 1 | ❌ at "Start listener" (fix 14), prep/install steps were no-ops |
-| 2026-11-29 | `POST /deploy/install` attempt 2 (after fix 14) | ⚠️ double-click → two runs (fix 16); one `dbca` died (DBT-50000, fix 17), the other carried on: listener up, `dbca` 46% at 11:3x |
-| 2026-11-29 | …same run, finished 11:38 | ✅ `site.yml` (`p=47491`): dbca 100% at 11:38:13 (`orcl_p`, SID `orcl`), 4 standby redo log groups, DG params, `orapworcl` relayed; recap vm3 `ok=37 changed=7 failed=0`, vm4 `failed=0` |
-| 2026-12-03 | `POST /deploy/standby` | ✅ 09:43→09:46 (3 min): `standby_prep` (NOMOUNT on VM4, `ORCL_S` reachable), RMAN active duplicate, MRP started; recap vm4 `ok=12 changed=7 failed=0`. Verified: VM3 `orcl_p PRIMARY READ WRITE`, VM4 `orcl_s PHYSICAL STANDBY MOUNTED`, MRP running, waiting for seq 7 (redo transport comes with the broker) |
-| 2026-12-03 | `POST /deploy/dataguard` | ✅ 10:10→10:14: broker config `orcl_dg` created and enabled, built-in validate asserted `SUCCESS`; vm3 `ok=13 failed=0` |
-| 2026-12-04 | Independent check | ✅ `dgmgrl SHOW CONFIGURATION`: `orcl_p` Primary, `orcl_s` Physical standby, MaxPerformance, **SUCCESS**; after `SWITCH LOGFILE` on the primary, VM4 MRP0 moved to the next sequence immediately; transport lag and apply lag `+00 00:00:00` |
-| 2026-12-04 | SQL Developer from the Windows host | ✅ all 3 connections + `dg_status.sql` verified with the bundled JDBC driver |
-| next | failover/switchover endpoints (`oracle-dataguard-failover-implementation.md`), teardown/rewind adapted for the RPM | not built yet |
+| Role | Ansible/FastAPI controller + **PRIMARY** | **PHYSICAL STANDBY** |
+| OS / kernel | CentOS 8.5.2111 / 4.18.0-348.el8 | same |
+| RAM / swap | 3.7 GB / 4 GB (2 GB partition + 2 GB `/u01/swapfile`); ~1.4 GB available, ~0.5 GB swap used | 3.7 GB / 4 GB; ~1.4 GB available, swap ~0 used |
+| `/u01` (40 GB) | 18 GB used (45%): software ~7 GB, staged RPM 2.7 GB, datafiles 3.1 GB, FRA, swapfile | 18 GB used (45%) |
+| Root FS | 5.5 GB used of 18 GB | 5.3 GB used of 18 GB |
+| Oracle | 19.3.0.0.0 EE (RPM), `ORACLE_HOME=/opt/oracle/product/19c/dbhome_1` (bind mount of `/u01/oracle`) | same |
+| Database | `db_name=orcl`, `db_unique_name=orcl_p`, SID `orcl`, CDB + PDB `orclpdb1`, READ WRITE, ARCHIVELOG, FORCE LOGGING | `orcl_s`, SID `orcl`, MOUNTED, real-time apply (MRP0) |
+| Memory params | `sga_target=1152M`, `pga_aggregate_target=384M` (from `-totalMemory 1536`) | same (inherited via SPFILE) |
+| Redo | 3 × 200 MB online groups + 4 × 200 MB standby redo logs (groups 11–14) | same |
+| FRA | `db_recovery_file_dest_size=10G`, 16.1% used | 10G, 13.9% used |
+| DG params | `log_archive_config=DG_CONFIG=(orcl_p,orcl_s)`; `log_archive_dest_2` **set by the broker**: `service="ORCL_S" ASYNC NOAFFIRM … valid_for=(online_logfile,all_roles)`; `fal_server` cleared by the broker; `standby_file_management=AUTO`; `dg_broker_start=TRUE` | `fal_server=ORCL_P`; `log_archive_dest_2` empty (gets set on role change) |
+| Broker | `orcl_dg`, MaxPerformance, **SUCCESS**, Fast-Start Failover disabled | |
+| Listener | `LISTENER` on 192.168.70.131:1521; static `orcl_p`, `orcl_p_DGMGRL` | 192.168.70.132:1521; static `orcl_s`, `orcl_s_DGMGRL` |
+| Services | uvicorn :8001 (`setsid nohup .venv/bin/uvicorn …`); Swagger `http://192.168.70.131:8001/api/docs` | n/a |
+| Controller toolchain | Python 3.9.6 venv, ansible-core 2.13.13, ansible.posix 1.6.2, FastAPI 0.109.0 | n/a |
+| Not yet | Instances/listener are **not** set to auto-start on reboot (no systemd unit / `oratab` `Y`); after a VM reboot, start the listener and `startup` (VM3) / `startup mount` (VM4) by hand | same |
 
-## Still open
+## Lessons learned
 
-1. **Primary/standby/broker phases are untested.** Expect at least one snag
-   in `dbca` or the RMAN duplicate on 4 GB VMs (memory, or the
-   listener/NOMOUNT connection). Check
-   `/opt/oracle/cfgtoollogs/dbca/` and the alert log under
-   `/opt/oracle/diag/rdbms/` first.
-2. **Release Update.** This is base 19.3 with no RU. Applying one means
-   OPatch plus `datapatch`, which isn't covered.
-3. **Storage.** `db_storage_type: FS` (plain filesystem). ASM would be a
-   much bigger rewrite.
-4. **Protection mode.** `MaxPerformance`/`ASYNC` by default
-   (`dg_protection_mode`). Try the stricter modes once the pair is healthy.
-5. **Teardown with the RPM.** In
-   [`oracle-rewind-and-teardown-implementation.md`](oracle-rewind-and-teardown-implementation.md),
-   `uninstall.yml` should become `dnf remove oracle-database-ee-19c` (plus
-   unmounting the bind mount and wiping `/u01/oracle`) instead of the zip's
-   `deinstall` tool. See the note at the top of that doc.
+Grouped by area. Each one cost real time in this build. The fix numbers
+refer to "Bugs fixed" above.
+
+### VMware Workstation
+- **"Can't resize disk" errors usually mean a snapshot chain.** Both VMs ran
+  from `*-000001.vmdk` with `snapshot.needConsolidate = "TRUE"` in the
+  `.vmsd` and an empty snapshot list (a half-finished delete). VMware won't
+  expand such a disk. **Adding a new disk works** even in that state, and
+  for Oracle a separate `/u01` disk is the better layout anyway. Still to do:
+  consolidate via Snapshot Manager.
+- `vmrun` (`C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe -T ws`)
+  handles `list`, `getGuestIPAddress -wait`, `start … nogui`.
+  `vmware-vdiskmanager.exe` creates disks. Edit the `.vmx` only while the VM
+  is powered off, and back it up first.
+- Shut down from inside the guest (`sudo shutdown -h now`), then poll
+  `vmrun list` until it reports 0, before touching the `.vmx`.
+- Mount new disks **by filesystem label** in fstab (`LABEL=u01`), not by
+  `/dev/nvme0n2p1`, so device renumbering can't break boot.
+
+### CentOS 8 / OS
+- **CentOS 8 is EOL**: `mirrorlist.centos.org` is gone. Every `dnf` fails
+  with *"Cannot prepare internal mirrorlist"*. A cached `dnf repolist` can
+  look fine. Repoint to `vault.centos.org` (8.5.2111). This is automated in
+  `prep.yml`.
+- EL8's default `python3` is 3.6. Use **`python39`** for the controller
+  venv (ansible-core 2.13 needs ≥ 3.8). Target-side modules (`dnf`,
+  `selinux`) need **`/usr/libexec/platform-python`**, hence
+  `ansible_python_interpreter` on the local `vm3` entry.
+- The **OL8 build of `oracle-database-preinstall-19c` installs fine on
+  CentOS 8.5** straight from `yum.oracle.com`. It creates the oracle user and
+  all 7 groups, plus sysctl and limits files, so the hand-written
+  sysctl/`pam_limits` tasks were dropped. It also already sets
+  `transparent_hugepage=never` via grubby.
+- Never rewrite `GRUB_CMDLINE_LINUX` wholesale; use `grubby --args=…`
+  (fix 1).
+
+### Oracle install (RPM)
+- The 19c EE RPM is **not relocatable**: `/opt/oracle` is fixed. Put it on a
+  bigger disk with a **bind mount** (`/u01/oracle` → `/opt/oracle`,
+  `x-systemd.requires-mounts-for=/u01`). Gotcha: both paths are then the same
+  inode, so don't set conflicting `mode`/`owner` on them in two tasks
+  (fix 13).
+- No response file, `runInstaller`, `orainstRoot.sh` or `root.sh`.
+  "Installed?" is just `rpm -q oracle-database-ee-19c`.
+- Base 19.3 predates EL8: set `CV_ASSUME_DISTID=OL7` for dbca/netca.
+- Sizing that worked: 4 GB RAM, 4 GB swap, `-totalMemory 1536` →
+  `sga_target=1152M`/`pga_aggregate_target=384M`. dbca took **~13 min**.
+  The RPM install takes a few minutes per host. `/u01` ends up 45% used with
+  CDB + 1 PDB + 10 GB FRA.
+- `dbca` **DBT-50000 "Unable to check for available memory"** when free RAM
+  is low: add `-J-Doracle.assistants.dbca.validate.ConfigurationParams=false`
+  (fix 17). `-archiveLogMode` isn't a 19c dbca flag; `-enableArchive true`
+  is enough.
+- `-useOMF true` makes the standby side trivial: the duplicate inherits
+  `db_create_file_dest` and creates `.../ORCL_S/...` itself. No
+  `DB_FILE_NAME_CONVERT` needed (fix 6).
+
+### Oracle Data Guard
+- **Oracle's environment isn't inherited**: `become_user: oracle` doesn't
+  read `.bash_profile`. Every task running an Oracle binary needs
+  `environment: ORACLE_HOME/ORACLE_BASE` (and `ORACLE_SID` for local
+  sqlplus). The symptom without it: *"Message NNNN not found; No message
+  file for product=network"* (fix 14).
+- **Leave redo transport to the broker.** Setting `log_archive_dest_2` by
+  hand makes 19c `ADD DATABASE` fail with ORA-16698 (fix 8). After `ENABLE
+  CONFIGURATION`, the broker wrote `log_archive_dest_2=service="ORCL_S" ASYNC
+  NOAFFIRM … valid_for=(online_logfile,all_roles)` on the primary and
+  cleared the primary's `fal_server`. Before the broker step, the standby
+  just sat at *"Media Recovery Waiting for T-1.S-7"*, which is expected.
+- **Connecting to a NOMOUNT/MOUNTED instance:** its service registers as
+  BLOCKED. Use a **static listener entry** for `<db_unique_name>` (and
+  `<db_unique_name>_DGMGRL` for the broker) plus **`(UR=A)`** in the connect
+  descriptor (fix 10). The same applies to SQL Developer/JDBC.
+- The SPFILE copied by `DUPLICATE … SPFILE` brings the **primary's paths**:
+  override `audit_file_dest` (and `control_files`) in the `SET` list, and
+  pre-create the dirs **oracle-owned** (fix 9).
+- RMAN active duplicate of a 3 GB CDB over the VMware NAT took **~2.5 min**.
+  The whole `standby.yml` took 3 min.
+- On a mounted standby only `v$`/fixed views work; `dba_*` → ORA-01219.
+- Local OS auth is the easy way in on the DB hosts: `sqlplus / as sysdba`,
+  `dgmgrl / "show configuration"` (as oracle), no password needed.
+
+### Ansible
+- `include_role`/`include_tasks` + `--tags` is unreliable here, so add
+  **dedicated playbooks** for partial runs (`prep.yml`) instead of tag
+  filtering.
+- Common silent-bug patterns found in the plan's code:
+  - **Jinja filter precedence**: `a == 'x' | ternary(...)` filters `'x'`
+    only (fix 2).
+  - A **quoted `when:` string is always truthy** (fix 3).
+  - Inside `<<'EOF'` **nothing is expanded**, so `v\$database` reaches
+    sqlplus literally (fix 5).
+  - `WHENEVER SQLERROR CONTINUE` hides real failures (fix 6).
+- Relative `copy: src:` paths in a role resolve against role/playbook dirs,
+  not the process's working directory, so pass **absolute** controller paths.
+- `update_password: on_create` doesn't fire if something else created the
+  user first. Use `always` + `password_hash('sha512', '<fixed salt>')` for
+  idempotency (fix 21).
+- Pin collection versions to what your ansible-core supports
+  (`ansible.posix <2.0` for core 2.13).
+
+### FastAPI service
+- `subprocess.run` returning normally ≠ success: **check the return code**
+  (fix 18). Three failed runs showed `success` before this.
+- **Guard against concurrent mutating runs** (Swagger double-click sends two
+  requests ~1 s apart): check *and* register under one lock → HTTP 409
+  (fix 16).
+- **Mask secrets** in anything an API returns (`-e` JSON, `-v` output)
+  (fix 19).
+- Expose the real progress log (`/logs/latest?source=ansible`), not just
+  request events (fix 20).
+- Find tools next to `sys.executable` so a non-activated venv works
+  (fix 15).
+- In-memory task history is lost on uvicorn restart; `logs/ansible.log`
+  survives.
+
+### Operations / workflow
+- **Never restart uvicorn while a playbook is running.** The run is a child
+  process, and history is in memory.
+- **`pkill -f "uvicorn app.main"` can kill the very shell running it**
+  (its own command line matches). Use `pkill -f "[u]vicorn app.main"`, and
+  run the stop and the start as **separate** commands.
+- Start uvicorn detached: `setsid nohup .venv/bin/uvicorn … < /dev/null &`.
+- **Watch the RMAN duplicate from the database side.** `ansible.log` only
+  prints a `shell` task's output when it finishes. Use the standby alert
+  log or `v$session_longops`.
+- **The GitHub mirror is public.** Keep passwords out of docs and commits.
+  `.env` is gitignored; the doc references `ORACLE_PWD` instead.
+- The guide's code listings are **regenerated from the real files**, so doc
+  and code can't drift.
+
+## Open items / tracker
+
+| # | Item | Status | Notes |
+|---|---|---|---|
+| 1 | Set the `oracle` OS password on VM3/VM4 | ☐ open | `sudo passwd oracle` on each, or `POST /deploy/prep` (role fixed in `ae6c8d8`) when nothing else runs |
+| 2 | Pull MSSQL FastAPI fixes onto VM1 and restart its uvicorn | ☐ open | `c568a42`; VM1 currently off |
+| 3 | Consolidate the pending VMware snapshot on VM3/VM4 | ☐ open | Snapshot Manager → consolidate; not blocking |
+| 4 | Auto-start DB + listener on reboot | ☐ open | systemd unit or `dbstart` with `/etc/oratab` `Y`; standby must `startup mount` |
+| 5 | Switchover/failover endpoints + live drill | ☐ next | per `oracle-dataguard-failover-implementation.md`; broker `SWITCHOVER TO orcl_s` / `FAILOVER TO`; needs FastAPI routes + playbooks |
+| 6 | Teardown / rewind / reset-baseline for the RPM install | ☐ open | `dnf remove oracle-database-ee-19c`, umount `/opt/oracle`, drop the fstab bind line, wipe `/u01/oracle`; keep `/u01/stage/*.rpm` |
+| 7 | Sync-rebuild of the standby | ☐ open | per `oracle-dataguard-sync-rebuild-implementation.md` |
+| 8 | Optional: Flashback Database on both sides | ☐ idea | makes failover reinstate cheap |
+| 9 | Optional: Release Update (OPatch + datapatch) | ☐ idea | base 19.3 only today |
+| 10 | Optional: try MaxAvailability (SYNC) | ☐ idea | `dg_protection_mode` var |
+| 11 | Optional: `/validate` via the API for a recorded run | ☐ optional | the same checks already ran inside `/dataguard` |
+| ✔ | VM resize, code, prep, primary, standby, broker, SQL Developer | ✅ done | see the journal above |
