@@ -219,6 +219,27 @@ reports `devops_VM1`). So every "controller-side" log below is a **local
 file on VM1 itself**, no SSH needed. VM2 (192.168.70.130) is the only
 genuinely separate/remote host, and its logs do require SSH.
 
+### The API service (since 2026-12-05)
+
+The API runs as **`mssql-api.service`** on VM1 and starts at boot. Don't
+start uvicorn by hand while the unit is active (port 8000 clash).
+```bash
+systemctl status mssql-api
+sudo journalctl -u mssql-api -f            # uvicorn output, access log, restarts
+sudo systemctl restart mssql-api           # only when NO playbook is running
+# (re)install the unit -- from the CLI, not through the API:
+cd ~/devops/my-devops-project/python-fastapi-mssql
+.venv/bin/ansible-playbook -i ansible/inventory/hosts.ini ansible/playbooks/api_service.yml
+```
+- One worker only (in-memory task history and 409 guard). A second
+  mutating call while one is queued or running returns **409** with the
+  running task's id.
+- SELinux on VM1 is enforcing. If a recreated `.venv` makes the unit fail
+  with `203/EXEC`, rerun `api_service.yml`: it relabels `.venv/bin` as
+  `bin_t`.
+- `mssql-server` itself is enabled on both VMs, and AG1 resumes by itself
+  after a reboot (verified 2026-12-05).
+
 ### On VM1 (the controller) -- all local paths, no SSH
 - **`python-fastapi-mssql/logs/ansible.log`** -- the actual persistent
   Ansible execution log. `ansible.cfg` sets `log_path` here, so every

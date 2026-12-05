@@ -1,5 +1,45 @@
 # FastAPI MSSQL Ansible Integration Change Log
 
+## API as a service, full concurrency guard, SELinux (2026-12-05)
+Applied live on VM1/VM2 after they were powered back on. Ported from
+`python-fastapi-oracle-dg`, where the same issues were found first.
+
+- **State found after the reboot:** `mssql-server` enabled and running on
+  both VMs, and **AG1 resumed by itself** (`devops_VM1` PRIMARY /
+  `devops_VM2` SECONDARY, CONNECTED/HEALTHY, AdventureWorks SYNCHRONIZED).
+  But the **FastAPI app was not running**: it had been started by hand,
+  there was no unit, and VM1's repo was 7 commits behind (no `c568a42`
+  fixes).
+- **`mssql-api.service`** (`ansible/playbooks/api_service.yml`, run from the
+  CLI on VM1): uvicorn as `devops`, enabled at boot, `Restart=on-failure`,
+  **one worker**.
+- **SELinux:** VM1 is *enforcing*. The unit first failed with
+  `status=203/EXEC` and `avc: denied { execute } … scontext=init_t
+  tcontext=user_home_t`, because systemd may not execute files labelled as
+  home-directory content. The playbook adds a persistent `semanage fcontext`
+  rule labelling `python-fastapi-mssql/.venv/bin(/.*)?` as `bin_t`, then runs
+  `restorecon`. SELinux stays enforcing. (The Oracle VMs didn't hit this only
+  because their `prep.yml` sets SELinux permissive.)
+- **`run.sh` "production" mode used `--workers 4`**: four processes, each
+  with its own in-memory task history and AG guard. `/status` could
+  contradict itself, and two workers could start conflicting playbooks. Now
+  a single worker.
+- **409 guard for every mutating task**, atomic. The previous guard covered
+  only AG operations (`AG_MUTATING_OPERATIONS`) and checked in the route,
+  then registered separately, so `/install`, `/backup-restore`, `/build`,
+  `/restore-adventureworks`, `/install-tools` could run twice at once (a
+  Swagger double-click sends two requests about 1 s apart). `start_task` now
+  checks and registers under one lock and raises `TaskConflictError` → HTTP
+  409. Only the read-only `ag-status` is exempt.
+- Test fix: `test_ansible_runner_uses_python_scripts_path` failed on VM1
+  (passed on Windows). The `c568a42` "find ansible-playbook next to the
+  running Python" lookup legitimately finds the venv's real binary there, so
+  the test now isolates `sys.executable` too.
+- Verified live: `POST /ag-status` → `success`, SA password shown as
+  `********` in `command`/`stdout`, `GET /logs/latest?source=ansible` works,
+  tests 14 passed on VM1 and on Windows.
+
+
 ## Task status, secret masking, and log access fixes (2026-11-29)
 Found while live-testing the sibling `python-fastapi-oracle-dg/` service (built
 from the same FastAPI skeleton) and ported back here. Unit-tested; not yet

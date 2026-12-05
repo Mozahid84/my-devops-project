@@ -3560,6 +3560,11 @@ refer to "Bugs fixed" above.
   and the bind mount.
 - The RPM ships `/etc/init.d/oracledb_ORCLCDB-19c`. It's for Oracle's
   sample `ORCLCDB` database; don't enable it for your own database.
+- **SELinux enforcing blocks systemd from executing a venv in a home
+  directory** (`203/EXEC`, `avc: denied { execute } … tcontext=user_home_t`).
+  The Oracle VMs are permissive (`prep.yml`), so `oracle-dg-api.service`
+  never hit it. The same unit on enforcing MSSQL VM1 did (2026-12-05); the
+  fix there is a `semanage fcontext` rule labelling `.venv/bin` as `bin_t`.
 - **Never (re)start the API's own service from a playbook run through the
   API.** Playbooks are children of uvicorn. Hence a CLI-only playbook and
   `manage_api_service=false` by default.
