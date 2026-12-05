@@ -374,15 +374,24 @@ blips, appropriate for a lab with a single network path between VM3 and VM4.
     append: yes
   tags: [prep, users]
 
-# update_password: always + a fixed salt. The preinstall RPM creates the
-# oracle user before this runs, so the original "on_create" never set a
-# password: the account was found locked ("!!") on 2026-12-03. A fixed salt
-# keeps the hash stable, so this stays idempotent (no "changed" on every run).
-- name: Set the oracle user's password (lab convenience for su - oracle)
+# The preinstall RPM creates the oracle user before this runs, so the original
+# "update_password: on_create" never set a password: the account was found
+# locked ("!!") on 2026-12-03. "always" fixed that but would also overwrite a
+# password set by hand on every rerun (rewind runs prep.yml again). So: set it
+# only while the account has NO usable password (passwd -S: LK = locked,
+# NP = none), and leave a manually set password (PS) alone.
+- name: Check the oracle user's password status
+  command: passwd -S {{ oracle_user }}
+  register: oracle_pw_status
+  changed_when: false
+  tags: [prep, users]
+
+- name: Set the oracle user's password only if it has none yet (lab convenience for su - oracle)
   user:
     name: "{{ oracle_user }}"
     password: "{{ oracle_os_password | password_hash('sha512', 'oracledglab') }}"
     update_password: always
+  when: oracle_pw_status.stdout.split()[1] in ['LK', 'NP', 'L']
   tags: [prep, users]
 
 - name: Hand /opt/oracle (bind mount) and the stage dir to the oracle user
@@ -1468,7 +1477,7 @@ and `oracle-dg-api.service` on the controller (only when
 
 - name: Display auto-start status
   debug:
-    msg: "{{ inventory_hostname }}: {{ ctl_status.stdout_lines }} | oracle-dg enabled{{ ' | oracle-dg-api enabled' if inventory_hostname == api_host else '' }}"
+    msg: "{{ inventory_hostname }}: {{ ctl_status.stdout_lines }} | oracle-dg enabled{{ ' | oracle-dg-api enabled' if (inventory_hostname == api_host and (manage_api_service | bool)) else '' }}"
   tags: [autostart]
 ```
 
@@ -1569,9 +1578,14 @@ do_stop() {
 case "$1" in
   start)  do_start ;;
   stop)   do_stop ;;
+  # status must exit 0 even with no instance (e.g. vm4 before the standby
+  # exists): the old `[ -n ... ] && echo` as the last command returned 1 and
+  # failed site.yml on vm4 during the first rewind (2026-12-05).
   status) echo "listener: $(lsnrctl status "$LISTENER" >/dev/null 2>&1 && echo up || echo down)"
-          echo "instance: $(instance_status || true)"
-          [ -n "$(instance_status)" ] && echo "role: $(db_role)" ;;
+          st=$(instance_status)
+          echo "instance: ${st:-none}"
+          if [ -n "$st" ]; then echo "role: $(db_role)"; fi
+          exit 0 ;;
   *)      echo "usage: $0 {start|stop|status}"; exit 2 ;;
 esac
 ```
@@ -2185,21 +2199,91 @@ class AnsibleOracleDeployer:
     def deploy_full_dg(self, task_id: str) -> None:
         self._run_task(task_id, self._run_full_dg_sequence)
 
-    def _run_full_dg_sequence(self) -> Dict[str, object]:
-        results: Dict[str, object] = {}
-        results["site"] = self.ansible.run_playbook("site.yml", extra_vars=self._build_extra_vars())
-        if not results["site"]["success"]:
-            raise SequenceStepError("site step failed; see results.site for details", results)
+    # Ordered steps of the full build. Each playbook skips what's already done
+    # (RPM installed, prep applied, spfile present, standby already a standby,
+    # broker config present, flashback on, ...), so rerunning it -- or running it
+    # after a teardown -- only (re)creates what's missing.
+    FULL_DG_STEPS = (
+        ("site", "site.yml"),          # prep + RPM + listener + primary DB + DB auto-start unit
+        ("standby", "standby.yml"),    # RMAN active duplicate to vm4
+        ("dataguard", "dataguard.yml"),  # broker configuration + validate
+        ("dr_prep", "dr_prep.yml"),    # flashback, THREAD 1 SRLs, orcl_rw/orclpdb1_rw services
+    )
 
-        results["standby"] = self.ansible.run_playbook("standby.yml", extra_vars=self._build_extra_vars())
-        if not results["standby"]["success"]:
-            raise SequenceStepError("standby step failed; see results.standby for details", results)
-
-        results["dataguard"] = self.ansible.run_playbook("dataguard.yml", extra_vars=self._build_extra_vars())
-        if not results["dataguard"]["success"]:
-            raise SequenceStepError("dataguard step failed; see results.dataguard for details", results)
-
+    def _run_steps(self, steps, results: Dict[str, object]) -> Dict[str, object]:
+        """Run playbooks in order, stopping at the first failure (SequenceStepError keeps partial results)."""
+        for key, playbook in steps:
+            results[key] = self.ansible.run_playbook(playbook, extra_vars=self._build_extra_vars())
+            if not results[key]["success"]:
+                raise SequenceStepError(f"{key} step failed; see results.{key} for details", results)
         return results
+
+    def _run_full_dg_sequence(self) -> Dict[str, object]:
+        return self._run_steps(self.FULL_DG_STEPS, {})
+
+    # --- Reverse path: two levels, mirroring python-fastapi-mssql ---
+    # Level 1  teardown       : DG config + both databases gone, software kept.
+    #          rewind         : teardown, then the SAME full-dg steps (rebuild).
+    # Level 2  reset-baseline : teardown + uninstall -> bare VMs (+ /u01, staged RPM).
+    #          Rebuild from there with POST /deploy/full-dg.
+
+    def deploy_teardown(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self._run_steps((("teardown", "teardown.yml"),), {}))
+
+    def deploy_rewind(self, task_id: str) -> None:
+        self._run_task(task_id, self._run_rewind_sequence)
+
+    def _run_rewind_sequence(self) -> Dict[str, object]:
+        return self._run_steps((("teardown", "teardown.yml"),) + self.FULL_DG_STEPS, {})
+
+    def deploy_reset_baseline(self, task_id: str) -> None:
+        self._run_task(task_id, self._run_reset_baseline_sequence)
+
+    def _run_reset_baseline_sequence(self) -> Dict[str, object]:
+        return self._run_steps((("teardown", "teardown.yml"), ("uninstall", "uninstall.yml")), {})
+
+    def get_rewind_plan(self) -> Dict[str, object]:
+        """Static description of the reverse path (not a live check-mode run:
+        these are shell/sqlplus/dgmgrl tasks Ansible --check can't simulate)."""
+        return {
+            "note": "Describes what each endpoint does; not a live dry-run.",
+            "teardown": {
+                "level": 1,
+                "endpoint": "POST /api/v1/deploy/teardown",
+                "playbooks": ["teardown.yml"],
+                "removes": [
+                    "Broker configuration (REMOVE CONFIGURATION from whichever database is live PRIMARY)",
+                    "oracle-dg.service stopped + disabled (SHUTDOWN IMMEDIATE, then ABORT safety net)",
+                    "Both databases: OMF datafiles/redo/controlfiles (oradata), FRA, admin/adump",
+                    "ORACLE_HOME/dbs: spfile, pfile, password file, broker dr1/dr2*.dat, hc/lk files",
+                    "/etc/oratab SID line, /tmp summaries, controller password-file relay",
+                ],
+                "keeps": ["Oracle software (RPM)", "listener (running)", "OS prep", "/u01 + staged RPM",
+                          "oracle user (and its password)", "diagnostic logs (/opt/oracle/diag)", "API service"],
+            },
+            "rewind": {
+                "level": "1 + rebuild",
+                "endpoint": "POST /api/v1/deploy/rewind",
+                "playbooks": ["teardown.yml"] + [p for _, p in self.FULL_DG_STEPS],
+                "note": "Rebuild = the same steps as POST /deploy/full-dg; already-done steps (RPM, prep) are skipped.",
+            },
+            "reset_baseline": {
+                "level": 2,
+                "endpoint": "POST /api/v1/deploy/reset-baseline",
+                "playbooks": ["teardown.yml", "uninstall.yml"],
+                "removes": [
+                    "Everything teardown removes, plus:",
+                    "oracle-dg.service unit + /usr/local/bin/oracle-dg-ctl",
+                    "listener, Oracle EE RPM (dnf remove), oracle-database-preinstall-19c",
+                    "/opt/oracle bind mount (+ fstab), /u01/oracle (software leftovers, inventory, diag logs)",
+                    "/u01/swapfile (+ fstab), oracle user + 7 groups, /etc/oratab line",
+                ],
+                "keeps": ["/u01 disk and /u01/stage/<rpm> (needs an Oracle account to re-download)",
+                          "vault repos, firewalld 1521, SELinux permissive, THP kernel arg, /etc/hosts (prep re-applies)",
+                          "the API service on the controller"],
+                "then": "POST /api/v1/deploy/full-dg rebuilds from bare",
+            },
+        }
 
     def get_hosts(self) -> Dict:
         return {
@@ -2392,7 +2476,8 @@ async def deploy_dataguard(background_tasks: BackgroundTasks):
 
 @router.post("/full-dg")
 async def deploy_full_dg(background_tasks: BackgroundTasks):
-    """Run the whole build in sequence: provision + primary DB, duplicate standby, configure Data Guard."""
+    """Run the whole build in sequence: provision + primary DB, duplicate standby, configure Data Guard, DR prep.
+    Idempotent: steps already done are skipped, so it also rebuilds after /teardown or /reset-baseline."""
     logger.info("Received deployment request - Full Data Guard workflow")
     try:
         task_id = deployer.start_task("full-dg")
@@ -2402,11 +2487,12 @@ async def deploy_full_dg(background_tasks: BackgroundTasks):
             "task_id": task_id,
             "message": "Full Oracle Data Guard build started",
             "engine": "ansible",
-            "playbooks": ["site.yml", "standby.yml", "dataguard.yml"],
+            "playbooks": [p for _, p in deployer.FULL_DG_STEPS],
             "operations": [
-                "Provision vm3 + vm4, create primary database (vm3)",
+                "Provision vm3 + vm4, create primary database (vm3) -- skips anything already installed",
                 "Duplicate standby database from primary (vm4)",
                 "Configure and enable the Data Guard broker",
+                "DR prep: flashback ON, THREAD 1 standby redo logs, orcl_rw/orclpdb1_rw services",
             ],
             "estimated_duration_minutes": 120,
         }
@@ -2549,6 +2635,51 @@ async def deploy_reinstate(background_tasks: BackgroundTasks, target: str):
     task_id, body = _start_dr_task(f"reinstate-{target}", playbook="reinstate.yml", target=target,
                                    message=f"Reinstate of {target} started", minutes=5)
     background_tasks.add_task(deployer.deploy_reinstate, task_id, target)
+    return body
+
+
+
+# ---------------------------------------------------------------------------
+# Reverse path -- two levels, mirroring python-fastapi-mssql
+# (docs/guides/oracle-rewind-and-teardown-implementation.md)
+# ---------------------------------------------------------------------------
+
+@router.get("/rewind-plan")
+async def get_rewind_plan():
+    """What /teardown, /rewind and /reset-baseline remove and keep (static, read-only)."""
+    return deployer.get_rewind_plan()
+
+
+@router.post("/teardown")
+async def deploy_teardown(background_tasks: BackgroundTasks):
+    """LEVEL 1: remove the Data Guard configuration and BOTH databases.
+    Keeps Oracle software, listener, OS prep, /u01 and the staged RPM. Rebuild: /full-dg."""
+    logger.info("Received deployment request - Teardown (level 1)")
+    task_id, body = _start_dr_task("teardown", playbook="teardown.yml",
+                                   message="Teardown started (DG config + both databases)", minutes=3)
+    background_tasks.add_task(deployer.deploy_teardown, task_id)
+    return body
+
+
+@router.post("/rewind")
+async def deploy_rewind(background_tasks: BackgroundTasks):
+    """LEVEL 1 + rebuild: teardown, then the same steps as /full-dg (site, standby,
+    dataguard, dr_prep). Already-installed software and OS prep are skipped."""
+    logger.info("Received deployment request - Rewind (teardown + full-dg)")
+    task_id, body = _start_dr_task("rewind", playbook="teardown.yml + full-dg steps",
+                                   message="Rewind started: teardown, then rebuild via the full-dg steps", minutes=35)
+    background_tasks.add_task(deployer.deploy_rewind, task_id)
+    return body
+
+
+@router.post("/reset-baseline")
+async def deploy_reset_baseline(background_tasks: BackgroundTasks):
+    """LEVEL 2: teardown + uninstall -> both VMs back to bare (keeps /u01 and the staged RPM).
+    Does not rebuild: call /full-dg afterwards."""
+    logger.info("Received deployment request - Reset baseline (level 2)")
+    task_id, body = _start_dr_task("reset-baseline", playbook="teardown.yml + uninstall.yml",
+                                   message="Reset to bare VMs started (teardown + uninstall)", minutes=8)
+    background_tasks.add_task(deployer.deploy_reset_baseline, task_id)
     return body
 ```
 
@@ -2835,9 +2966,10 @@ conflicts with an existing AG). The one exception: `dataguard_broker.yml`'s
 `CREATE CONFIGURATION` is also gated (on `ORA-16532`), so a rerun there is
 safe too.
 
-Tearing down an Oracle Data Guard pair cleanly (remove the broker
-configuration, stop recovery, drop the standby, `dbca -deleteDatabase`,
-deinstall software) is its own topic — covered in
+**Implemented 2026-12-05:** `POST /deploy/teardown` (level 1),
+`/rewind` (teardown + the full-dg steps), `/reset-baseline` (level 2 → bare
+VMs), `GET /deploy/rewind-plan`. All three were run live. Tearing down an
+Oracle Data Guard pair cleanly is its own topic — covered in
 [`oracle-rewind-and-teardown-implementation.md`](oracle-rewind-and-teardown-implementation.md),
 the same way
 [`mssql-rewind-and-teardown-implementation.md`](mssql-rewind-and-teardown-implementation.md)
@@ -3247,6 +3379,18 @@ GitLab (source of truth) and GitHub (public mirror). Times are lab-local.
 | 42 | `POST /switchover?target=vm3`: **60 s**; VM3 shows rows 1, 2 and **21** (written on VM4; the identity jumped 2→21 because of the lost sequence cache); SQL Developer DG1/DG2 → VM3, DG3/DG4 OK | ✅ original layout | n/a |
 | 43 | Docs: services/auto-start section, log table (journal rows), Part 3/4 listings for autostart, lessons, tracker | | this commit |
 
+### 2026-12-05: reverse path in two levels (rewind / reset-baseline) + rebuilds
+
+| # | What | Result / evidence | Commit |
+|---|---|---|---|
+| 44 | Built the reverse path from `oracle-rewind-and-teardown-implementation.md`, adapted to reality: `teardown.yml` (level 1), `uninstall.yml` (level 2), `/teardown`, `/rewind` (= teardown + the **same `FULL_DG_STEPS` as `/full-dg`**), `/reset-baseline` (teardown + uninstall), `GET /rewind-plan`. `/full-dg` gained a 4th step `dr_prep`. `prep.yml` no longer overwrites a hand-set oracle password. Tests 33. | | `80a3d0d` |
+| 45 | `POST /rewind`, teardown step: broker removed from the live primary, 11–12 files/dirs per host deleted, software kept. **The listener was found stopped** (stopping `oracle-dg` stops it) → teardown now restarts it. | ✅ 48 s | `b983911` |
+| 46 | …site step: prep/RPM/listener **skipped as done (31 s)**, then dbca rebuilt the primary (~13 min). **Failed on vm4**: `oracle-dg-ctl status` exited 1 with no instance (last line `[ -n … ] && echo`). The sequence stopped as designed. | ❌ → fixed | `858dd4a` |
+| 47 | `POST /full-dg` to continue (reuse): `site` 40 s (primary already there → dbca skipped), `standby` 113 s, `dataguard` 62 s, `dr_prep` 31 s | ✅ 260 s total | n/a |
+| 48 | `POST /reset-baseline` #1: teardown OK (listener=1 now); uninstall **failed at `dnf remove`**: the EE RPM's `%preun` ran `chmod -R 777 /tmp` (sticky bit gone on both VMs!) and then aborted on a failing `deinstall -checkonly`. `/tmp` restored to 1777 by hand; uninstall now uses `rpm -e --noscripts` + a `/tmp` 1777 safety task. | ❌ → fixed | `0dd214e` |
+| 49 | `POST /reset-baseline` #2: teardown idempotent (`changed=0`), uninstall 31 s. Verified bare: no Oracle RPMs/user/groups, no `/opt/oracle` mount, fstab clean, no extra swap, no `oracle-dg` units, `/tmp` 1777; **`/u01/stage/<rpm>` kept** (2.9 GB), API service kept | ✅ 60 s | n/a |
+| 50 | `POST /full-dg` **from bare VMs** | ✅ **98 min, no manual steps**: prep from bare (repos, bind mount, swapfile, preinstall, user) + RPM reinstall from /u01/stage ≈ 5 min, dbca ≈ 88 min (seed restore 1 h 14 min, slow host I/O), standby 120 s, dataguard 63 s, dr_prep 32 s. Verified: broker SUCCESS, no Insufficient SRLs, flashback YES both, auto-start enabled both, SQL Developer DG1–DG4 OK | n/a |
+
 ## Current state snapshot (2026-12-04)
 
 | Item | VM3 `devops_VM3` 192.168.70.131 | VM4 `devops_VM4` 192.168.70.132 |
@@ -3439,6 +3583,36 @@ refer to "Bugs fixed" above.
 - After the failover, role-based services and SQL Developer DG1/DG2
   followed the new primary automatically, including after its reboot.
 
+### Reverse path: teardown / reset-baseline (2026-12-05)
+- **Model the rebuild as the same steps as the build.** `/rewind` =
+  teardown + `FULL_DG_STEPS`. Because every step is idempotent (RPM
+  `rpm -q`, prep, spfile check, standby role check, broker ORA-16532 gate,
+  flashback/SRL checks), the same `/full-dg` can resume after a partial
+  failure, rebuild after level 1 (site 31–40 s, no reinstall) or build from
+  bare after level 2. **One code path, three uses.**
+- **A rebuilt primary can inherit the old DG config** unless the broker
+  files `dr1*/dr2*.dat` in `ORACLE_HOME/dbs` are deleted (`dg_broker_start=TRUE`).
+- **dbca refuses an SID still in `/etc/oratab`**, so teardown must remove the
+  line (auto-start re-adds it).
+- **Stopping the auto-start unit also stops the listener**, because the
+  control script's `stop` does both. Level 1 restarts it.
+- **Status commands must exit 0.** `cmd && echo` as a script's last line
+  makes the script fail whenever the condition is false. That broke
+  `site.yml` on a host with no instance yet.
+- **The Oracle 19c EE RPM's uninstall scriptlet is hostile:**
+  `chmod -R 777 /tmp` (removes the sticky bit host-wide), then `deinstall
+  -checkonly` as oracle, which can fail and abort the erase. Use `rpm -e
+  --noscripts` when you're wiping `ORACLE_BASE` anyway, and check
+  `stat -c %a /tmp` = 1777 afterwards.
+- **Keep what can't be re-downloaded** (`/u01/stage/<rpm>`), and assert it
+  in a test.
+- **Don't overwrite what a person set by hand.** The OS password is set only
+  when the account has none (`passwd -S` LK/NP). Level 2 recreates the user,
+  so the password goes back to `ORACLE_PWD` and must be reset by hand.
+- **Monitoring trap:** a "tail the log and grep for `fatal:`" wait loop
+  matched the **previous** run's failure lines and stopped at once. Match on
+  the current run's PID or on lines after the start time.
+
 ### Ansible
 - `include_role`/`include_tasks` + `--tags` is unreliable here, so add
   **dedicated playbooks** for partial runs (`prep.yml`) instead of tag
@@ -3502,13 +3676,14 @@ refer to "Bugs fixed" above.
 | 3 | Consolidate the pending VMware snapshot on VM3/VM4 | ☐ open | Snapshot Manager → consolidate; not blocking |
 | 4 | Auto-start DB + listener (+ API) on reboot | ✅ done | `oracle-dg.service` (role-aware) both hosts, `oracle-dg-api.service` on VM3; verified by rebooting VM4 as primary and VM3 as standby |
 | 5 | Switchover/failover endpoints + live drill | ✅ done | switchover ×4, guard refusal, **forced failover (40 s) + reinstate (70 s) drill passed with zero data loss** |
-| 6 | Teardown / rewind / reset-baseline for the RPM install | ☐ open | `dnf remove oracle-database-ee-19c`, umount `/opt/oracle`, drop the fstab bind line, wipe `/u01/oracle`; keep `/u01/stage/*.rpm` |
-| 7 | Sync-rebuild of the standby | ☐ open | per `oracle-dataguard-sync-rebuild-implementation.md` |
+| 6 | Teardown / rewind / reset-baseline for the RPM install | ✅ done | level 1 `/teardown` + `/rewind`, level 2 `/reset-baseline`, rebuild via `/full-dg`; all run live 2026-12-05 |
+| 7 | Sync-rebuild of the standby only (keep the primary) | ☐ open | per `oracle-dataguard-sync-rebuild-implementation.md`; `/reinstate` + `/rewind` cover most cases today |
 | 8 | Flashback Database on both sides | ✅ done | `/dr-prep` 2026-12-04 |
 | 9 | Optional: Release Update (OPatch + datapatch) | ☐ idea | base 19.3 only today |
 | 10 | Optional: try MaxAvailability (SYNC) | ☐ idea | `dg_protection_mode` var |
 | 11 | Optional: `/validate` via the API for a recorded run | ☐ optional | the same checks already ran inside `/dataguard` |
 | 12 | SQL Developer connections that survive switchover/failover | ✅ done | DG1/DG2 follow the primary (`orcl_rw`/`orclpdb1_rw`), DG3/DG4 host-bound with `UR=A`; verified both directions |
 | 13 | Optional: Fast-Start Failover with an observer (automatic failover) | ☐ idea | needs a third place to run `dgmgrl` OBSERVER (e.g. VM1 or the Windows host) |
-| 14 | Optional: drop the drill table `system.dg_drill` in ORCLPDB1 | ☐ tidy | kept as evidence of the 2026-12-04 drill |
+| 14 | Drill table `system.dg_drill` | ✅ gone | removed with the databases by the 2026-12-05 rewind |
+| 15 | Set your own oracle OS password again | ☐ you | level 2 recreated the user with `ORACLE_PWD`: `sudo passwd oracle` on VM3 + VM4 |
 | ✔ | VM resize, code, prep, primary, standby, broker, SQL Developer, dr-prep, switchover, failover + reinstate drill, auto-start | ✅ done | see the journal above |

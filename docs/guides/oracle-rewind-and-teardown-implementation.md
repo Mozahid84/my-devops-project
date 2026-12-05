@@ -1,4 +1,4 @@
-# Oracle Data Guard Lab Rewind & Teardown — Implementation Plan
+# Oracle Data Guard Lab Rewind & Teardown — Implementation
 
 > This is the concrete, Oracle-specific implementation of the generic pattern
 > sketched in [`oracle-rewind-and-teardown-design.md`](oracle-rewind-and-teardown-design.md).
@@ -10,11 +10,15 @@
 > [`mssql-rewind-and-teardown-implementation.md`](mssql-rewind-and-teardown-implementation.md)
 > has to the MSSQL build guide.
 >
-> **Same caveat as the build guide it extends: this is a plan to review, not
-> a record of a working build.** Nothing here has been run against
-> `devops_VM3`/`devops_VM4` yet — treat the first real run as the actual
-> test, especially the `deinstall` step (Part 3 below), which has a
-> real reputation for being finicky about silent/non-interactive mode.
+> **Status (2026-12-05): implemented and live-tested** in
+> `python-fastapi-oracle-dg/`. There are two levels, like the MSSQL service:
+> **level 1** `POST /deploy/teardown` (DG config + both databases, software
+> kept), with `POST /deploy/rewind` = teardown + the **same steps as
+> `/full-dg`**. **Level 2** is `POST /deploy/reset-baseline` = teardown +
+> uninstall (bare VMs; `/u01` and the staged RPM kept), then `/full-dg`
+> rebuilds. `GET /deploy/rewind-plan` describes it. Every listing below is
+> the real code. Live results are at the end; differences from this plan are
+> in [How it ended up](#how-it-ended-up-differences-from-the-plan).
 
 > **Update 2026-11-29 (applies to everything below):** the build this doc extends is now
 > real code in `python-fastapi-oracle-dg/`, with three changes that affect this doc:
@@ -57,6 +61,22 @@ Decisions, matching the MSSQL plan's precedent:
 The end goal: get the code changes in place, then run a **reset-baseline → full-dg**
 cycle as proof the build goes straight through on a genuinely bare VM pair,
 the same proof point the MSSQL plan used.
+
+## How it ended up (differences from the plan)
+
+| Plan said | Built / why |
+|---|---|
+| Broker config removed "from vm3" | Removed from whichever database is **live PRIMARY**: roles may have been swapped by `/switchover` or `/failover`. |
+| `dbca -deleteDatabase` on the primary, manual delete on the standby | **Both deleted the same way**: stop → delete files. With OMF, the files are under `oradata/<DB_UNIQUE_NAME>/` and `fast_recovery_area/<DB_UNIQUE_NAME>/`, plus `admin/*`. dbca would also miss the broker files. |
+| Remove spfile/pfile/orapw | Also the **broker config files `dr1*.dat`/`dr2*.dat`**, `hc_*.dat`, `lk*`. A rebuilt primary starts with `dg_broker_start=TRUE` and would pick up the old broker configuration. |
+| Leave `/etc/oratab` | **Remove the `orcl:` line.** Otherwise dbca refuses to reuse SID `orcl`. `site.yml` (autostart) re-adds it. |
+| n/a (no auto-start then) | **Stop + disable `oracle-dg.service`** so a reboot doesn't try to start a deleted database; `site.yml` re-enables it. |
+| Listener left running | Stopping the unit also stops the listener, so teardown **starts it again** (the first run showed `listener=0`). |
+| `uninstall.yml`: `deinstall` tool | RPM install → **`dnf remove oracle-database-ee-19c`** and `oracle-database-preinstall-19c`, then unmount the `/opt/oracle` bind mount (and fstab), remove the swapfile (and fstab), `/u01/oracle`, the units/script, the oracle user + 7 groups. |
+| "software/ is never touched" | Same rule where the RPM really lives: **`/u01/stage/<rpm>` and `/u01` are kept**; a test asserts uninstall never deletes them. |
+| `rewind` = teardown + `site.yml -l vm3` (then standby/dataguard by hand) | **`rewind` = teardown + the full `/full-dg` steps** (`site`, `standby`, `dataguard`, `dr_prep`). `full-dg` is idempotent, so the software/OS steps are skipped and only the databases and DG are rebuilt. `/full-dg` gained `dr_prep` (Flashback, THREAD 1 SRLs, `orcl_rw` services), so every rebuild comes back DR-ready. |
+| — | `prep.yml` used to overwrite the oracle OS password on every run; now it sets one only if the account has none (`passwd -S` = LK/NP), so a hand-set password survives `rewind`. |
+| Diagnostics deleted | Level 1 **keeps `/opt/oracle/diag`** (alert/broker/listener logs) for review; level 2 removes them with `/u01/oracle`. |
 
 ## What state actually needs reversing
 
@@ -115,67 +135,71 @@ call on a host that never had a database, or to re-run twice in a row.
 
 ```yaml
 ---
-# Reverse dataguard_broker.yml + duplicate_standby.yml + standby_prep.yml +
-# primary_db.yml. Leaves Oracle software and the listener installed and
-# running; safe to re-run.
+# LEVEL 1 teardown: remove the Data Guard configuration and BOTH databases.
+# Keeps: Oracle software (RPM), listener (running), OS prep, /u01, the staged
+# RPM, the oracle user. Rebuild with POST /deploy/full-dg (or /rewind, which
+# chains teardown + full-dg). Safe to re-run on a host with no database.
+#
+# Differences from the original plan (oracle-rewind-and-teardown-implementation.md):
+# - Roles may have been swapped by switchover/failover, so the broker
+#   configuration is removed from whichever database is LIVE primary, not
+#   assumed to be vm3.
+# - Both databases are removed the same way (stop -> delete files), not dbca on
+#   the primary + manual on the standby: OMF layout, broker dr*.dat files and
+#   the /etc/oratab line all have to go, or a rebuilt primary reads the old
+#   broker config (dg_broker_start=TRUE) and dbca refuses the SID.
+# - oracle-dg.service (OS auto-start) is stopped and disabled so a reboot
+#   doesn't try to start a deleted database; site.yml re-enables it.
+# - Diagnostic logs (/opt/oracle/diag) are KEPT for review; uninstall removes them.
 
-- name: Check whether a broker configuration exists
-  become: yes
-  become_user: "{{ oracle_user }}"
-  shell: |
-    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ primary_db_unique_name | upper }} "SHOW CONFIGURATION"
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
-  register: dg_config_check
-  when: inventory_hostname == 'vm3'
-  changed_when: false
-  failed_when: false
-  tags:
-    - teardown
-
-- name: Disable and remove the broker configuration (updates both databases' control files)
-  become: yes
-  become_user: "{{ oracle_user }}"
-  shell: |
-    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ primary_db_unique_name | upper }} <<EOF
-    DISABLE CONFIGURATION;
-    REMOVE CONFIGURATION;
-    EXIT;
-    EOF
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
-  when: inventory_hostname == 'vm3' and 'ORA-16532' not in dg_config_check.stdout
-  changed_when: true
-  failed_when: false
-  tags:
-    - teardown
-
-- name: Check for an active standby database on this host
-  stat:
-    path: "{{ oracle_home }}/dbs/spfile{{ oracle_sid }}.ora"
-  register: standby_spfile_check
-  when: inventory_hostname == 'vm4'
-  tags:
-    - teardown
-
-- name: Cancel managed recovery on the standby (safety net)
+- name: Read the live instance state and role
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
     {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
-    ALTER DATABASE RECOVER MANAGED STANDBY DATABASE CANCEL;
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT 'STATE=' || i.status || '|ROLE=' || d.database_role FROM v$instance i, v$database d;
     EXIT;
     EOF
-  environment:
+  environment: &oracle_env
     ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
     ORACLE_SID: "{{ oracle_sid }}"
-  when: inventory_hostname == 'vm4' and standby_spfile_check.stat.exists
+  register: td_state
   changed_when: false
   failed_when: false
-  tags:
-    - teardown
+  tags: [teardown]
 
-- name: Shut down the standby instance
+- name: Show what was found
+  debug:
+    msg: "{{ inventory_hostname }}: {{ (td_state.stdout | trim) if 'STATE=' in td_state.stdout else 'no running instance' }}"
+  tags: [teardown]
+
+# One dgmgrl command on the primary updates the broker metadata of both
+# members, so it must run while both are still up -- before any shutdown.
+# The linear strategy finishes this task on all hosts before the next starts.
+- name: Remove the broker configuration (from the live primary)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ ((oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name)) | upper }}
+    "REMOVE CONFIGURATION"
+  environment: *oracle_env
+  register: td_broker
+  changed_when: "'Removed configuration' in td_broker.stdout"
+  failed_when: false
+  when: "'ROLE=PRIMARY' in td_state.stdout"
+  tags: [teardown]
+
+- name: Stop and disable OS auto-start (oracle-dg.service = SHUTDOWN IMMEDIATE)
+  systemd:
+    name: oracle-dg.service
+    state: stopped
+    enabled: no
+  failed_when: false
+  tags: [teardown]
+
+- name: Make sure no instance is left running (SHUTDOWN ABORT safety net)
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
@@ -183,81 +207,96 @@ call on a host that never had a database, or to re-run twice in a row.
     SHUTDOWN ABORT;
     EXIT;
     EOF
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
-    ORACLE_SID: "{{ oracle_sid }}"
-  when: inventory_hostname == 'vm4' and standby_spfile_check.stat.exists
-  changed_when: true
+  environment: *oracle_env
+  changed_when: false
   failed_when: false
-  tags:
-    - teardown
+  tags: [teardown]
 
-- name: Remove the standby's database files
+- name: Find this database's files in ORACLE_HOME/dbs (spfile, pfile, password file, broker config, locks)
+  find:
+    paths: "{{ oracle_home }}/dbs"
+    patterns:
+      - "spfile{{ oracle_sid }}.ora"
+      - "init{{ oracle_sid }}.ora"
+      - "orapw{{ oracle_sid }}"
+      - "dr1*.dat"
+      - "dr2*.dat"
+      - "hc_{{ oracle_sid }}.dat"
+      - "lk*"
+      - "snapcf_{{ oracle_sid }}.f"
+  register: td_dbs_files
+  tags: [teardown]
+
+- name: Find datafiles, FRA and admin (audit) directories
+  find:
+    paths:
+      - "{{ db_data_dir }}"
+      - "{{ db_fra_dir }}"
+      - "{{ oracle_base }}/admin"
+    file_type: any
+  register: td_db_dirs
+  tags: [teardown]
+
+- name: Delete the database files
   file:
     path: "{{ item }}"
     state: absent
-  loop:
-    - "{{ db_data_dir }}/{{ db_name }}"
-    - "{{ oracle_home }}/dbs/spfile{{ oracle_sid }}.ora"
-    - "{{ oracle_home }}/dbs/init{{ oracle_sid }}.ora"
-    - "{{ oracle_home }}/dbs/orapw{{ oracle_sid }}"
-  when: inventory_hostname == 'vm4'
-  tags:
-    - teardown
+  loop: "{{ (td_dbs_files.files + td_db_dirs.files) | map(attribute='path') | list }}"
+  tags: [teardown]
 
-- name: Check for the primary database on this host
-  stat:
-    path: "{{ oracle_home }}/dbs/spfile{{ oracle_sid }}.ora"
-  register: primary_spfile_check
-  when: inventory_hostname == 'vm3'
-  tags:
-    - teardown
-
-- name: Delete the primary database via dbca
-  become: yes
-  become_user: "{{ oracle_user }}"
-  shell: |
-    {{ oracle_home }}/bin/dbca -silent -deleteDatabase -sourceDB {{ oracle_sid }}
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
-    ORACLE_BASE: "{{ oracle_base }}"
-    ORACLE_SID: "{{ oracle_sid }}"
-  when: inventory_hostname == 'vm3' and primary_spfile_check.stat.exists
-  changed_when: true
-  tags:
-    - teardown
-
-- name: Remove leftover primary password file (dbca does not always clean this up)
-  file:
-    path: "{{ oracle_home }}/dbs/orapw{{ oracle_sid }}"
+- name: Remove the SID from /etc/oratab (dbca refuses an existing SID)
+  lineinfile:
+    path: /etc/oratab
+    regexp: '^{{ oracle_sid }}:'
     state: absent
-  when: inventory_hostname == 'vm3'
-  tags:
-    - teardown
+  failed_when: false
+  tags: [teardown]
 
-- name: Remove deployment summary file
+- name: Remove the deployment summary
   file:
     path: "/tmp/oracle_deployment_{{ inventory_hostname }}.txt"
     state: absent
-  tags:
-    - teardown
+  tags: [teardown]
 
-- name: Clear controller-side password-file relay directory (vm3 only, runs once)
+- name: Clear the controller-side password-file relay
   file:
     path: "{{ local_cert_relay_dir }}"
     state: absent
   delegate_to: localhost
   become: false
-  when: inventory_hostname == "vm3"
-  tags:
-    - teardown
+  run_once: true
+  tags: [teardown]
+
+# Stopping oracle-dg.service also stops the listener (oracle-dg-ctl stop does
+# both). Level 1 keeps the listener running, like the MSSQL teardown keeps
+# mssql-server up (first live run showed listener=0).
+- name: Start the listener again (level 1 keeps it running)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/lsnrctl status {{ listener_name }} >/dev/null 2>&1 || {{ oracle_home }}/bin/lsnrctl start {{ listener_name }} >/dev/null
+  environment: *oracle_env
+  changed_when: false
+  tags: [teardown]
+
+- name: Confirm nothing is left
+  shell: |
+    echo "instances=$(pgrep -c -f '[o]ra_pmon_' || true)"
+    echo "oradata=$(ls -A {{ db_data_dir }} 2>/dev/null | wc -l) fra=$(ls -A {{ db_fra_dir }} 2>/dev/null | wc -l)"
+    echo "listener=$(pgrep -c -f '[t]nslsnr' || true) software=$(test -x {{ oracle_home }}/bin/sqlplus && echo kept || echo missing)"
+  register: td_check
+  changed_when: false
+  tags: [teardown]
+
+- name: Display teardown result
+  debug:
+    msg: "{{ inventory_hostname }}: broker={{ 'removed' if (td_broker is changed) else ('n/a' if td_broker is skipped else (td_broker.stdout | default('') | trim)) }} | removed {{ (td_dbs_files.files + td_db_dirs.files) | length }} file(s)/dir(s) | {{ td_check.stdout_lines | join(' | ') }}"
+  tags: [teardown]
 ```
 
-Note what's deliberately absent from this file: nothing under
-`{{ local_software_dir }}` on the controller, and no `file: state=absent`
-against `{{ oracle_home }}` itself — `teardown.yml` only ever removes
-*database* state, never the software installation. That's `uninstall.yml`'s
-job.
+Note what's deliberately absent: nothing under `/u01/stage` or the controller's
+`software/`, no `file: state=absent` on `ORACLE_HOME`, and `/opt/oracle/diag` is
+kept. Level 1 only removes *database* state; the software is level 2's job.
 
 ### 2. New: `python-fastapi-oracle-dg/ansible/roles/oracle_dg/tasks/uninstall.yml`
 
@@ -266,161 +305,204 @@ Deep wipe — Oracle software, the oracle OS user/groups, and every directory
 
 ```yaml
 ---
-# Deep wipe: removes Oracle software and the oracle OS account entirely,
-# returning the host to a bare VM. Run teardown.yml first if a database or
-# broker configuration might still exist -- this file does not attempt any
-# database-aware cleanup, it shuts down whatever's running and deletes
-# everything.
+# LEVEL 2 (deep wipe), run AFTER teardown.yml (reset-baseline chains them):
+# return both hosts to "bare VM + data disk". Rebuild with POST /deploy/full-dg.
+#
+# Removes: oracle-dg.service + control script, listener, Oracle EE RPM and
+#   oracle-database-preinstall-19c, the /opt/oracle bind mount (fstab too),
+#   everything under /u01/oracle (software leftovers, inventory, diag logs),
+#   the /u01/swapfile (fstab too), the oracle user + its 7 groups, /etc/oratab line.
+# KEEPS (deliberately):
+#   - /u01 itself and /u01/stage/<rpm>: the 2.7 GB RPM needs an Oracle account
+#     to download, so it's never deleted (the original plan's "software/ is
+#     never touched" rule, applied to where the RPM actually lives).
+#   - CentOS vault repo fix, firewalld 1521, SELinux permissive, THP-off
+#     kernel arg, /etc/hosts entries: harmless on an Oracle-less VM, and
+#     prep.yml re-applies them idempotently.
+#   - The API unit on the controller (it's running this playbook).
+# Replaces the zip-era `deinstall` tool: for an RPM install, `dnf remove` is
+# the supported uninstall.
 
-- name: Stop the listener
-  become: yes
-  become_user: "{{ oracle_user }}"
-  shell: "{{ oracle_home }}/bin/lsnrctl stop {{ listener_name }}"
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
+- name: Stop and disable oracle-dg.service
+  systemd:
+    name: oracle-dg.service
+    state: stopped
+    enabled: no
   failed_when: false
-  tags:
-    - uninstall
+  tags: [uninstall]
 
-- name: Shut down any running instance (safety net if teardown.yml wasn't run first)
+- name: Stop the listener and any instance
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
-    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    {{ oracle_home }}/bin/lsnrctl stop {{ listener_name }} >/dev/null 2>&1
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF' >/dev/null 2>&1
     SHUTDOWN ABORT;
     EXIT;
     EOF
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
-    ORACLE_SID: "{{ oracle_sid }}"
-  changed_when: false
-  failed_when: false
-  tags:
-    - uninstall
-
-- name: Run Oracle's deinstall tool (best effort -- see note below)
-  become: yes
-  become_user: "{{ oracle_user }}"
-  shell: |
-    yes | {{ oracle_home }}/deinstall/deinstall -silent
+    true
   environment:
     ORACLE_HOME: "{{ oracle_home }}"
     ORACLE_BASE: "{{ oracle_base }}"
-  register: deinstall_result
-  changed_when: true
+    ORACLE_SID: "{{ oracle_sid }}"
+  changed_when: false
   failed_when: false
-  tags:
-    - uninstall
+  tags: [uninstall]
 
-- name: Display deinstall result
-  debug:
-    msg: "{{ inventory_hostname }} deinstall rc={{ deinstall_result.rc }} -- forcing directory removal regardless, see next tasks"
-  tags:
-    - uninstall
+- name: Kill anything still running as oracle (userdel refuses otherwise)
+  shell: pkill -9 -u {{ oracle_user }} && echo KILLED || true
+  register: td_kill
+  changed_when: "'KILLED' in td_kill.stdout"
+  tags: [uninstall]
 
-- name: Force-remove Oracle directories regardless of deinstall's outcome
+- name: Remove the auto-start unit and control script
   file:
     path: "{{ item }}"
     state: absent
   loop:
-    - "{{ oracle_home }}"
-    - "{{ oracle_base }}"
-    - "{{ oracle_inventory_dir }}"
-    - "{{ oracle_stage_dir }}"
-  tags:
-    - uninstall
+    - /etc/systemd/system/oracle-dg.service
+    - /usr/local/bin/oracle-dg-ctl
+  register: td_units
+  tags: [uninstall]
 
-- name: Remove /etc/oratab entries for this SID (left behind by root.sh/dbca)
-  lineinfile:
-    path: /etc/oratab
-    regexp: "^{{ oracle_sid }}:"
+- name: Reload systemd
+  systemd:
+    daemon_reload: yes
+  when: td_units is changed
+  tags: [uninstall]
+
+# NOT `dnf remove`: the EE RPM's %preun scriptlet (seen live 2026-12-05)
+#   1. runs `chmod -R 777 /tmp` -- strips /tmp's sticky bit on the whole host;
+#   2. runs `deinstall -silent -checkonly` as oracle, which failed here
+#      ("bash: -p: command not found", missing netca log, "[SEVERE] ...
+#      discovering the configuration") -> scriptlet exit 1 -> removal aborted.
+# --noscripts skips both. Safe because the next tasks delete /u01/oracle
+# (= /opt/oracle) completely anyway, which is all the scriptlet's deinstall
+# would have cleaned up.
+- name: Remove the Oracle EE RPM without its scriptlets
+  shell: |
+    if rpm -q {{ oracle_rpm_package }} >/dev/null 2>&1; then
+      rpm -e --noscripts {{ oracle_rpm_package }} && echo REMOVED
+    fi
+  register: td_rpm
+  changed_when: "'REMOVED' in td_rpm.stdout"
+  tags: [uninstall]
+
+- name: Undo the EE RPM scriptlet's side effects if it ever ran (/tmp sticky bit, deinstall dirs)
+  shell: |
+    for d in /tmp /tmp/.X11-unix /tmp/.ICE-unix /tmp/.font-unix /tmp/.XIM-unix /tmp/.Test-unix; do
+      if [ -d "$d" ] && [ "$(stat -c %a "$d")" != "1777" ]; then chmod 1777 "$d" && echo "FIXED $d"; fi
+    done
+    for d in /tmp/deinstall_rsp_*; do [ -d "$d" ] && rm -rf "$d" && echo "REMOVED $d"; done
+    true
+  register: td_tmpfix
+  changed_when: "'FIXED' in td_tmpfix.stdout or 'REMOVED' in td_tmpfix.stdout"
+  tags: [uninstall]
+
+- name: Remove oracle-database-preinstall-19c (takes its sysctl/limits files with it)
+  dnf:
+    name: oracle-database-preinstall-19c
     state: absent
-  failed_when: false
-  tags:
-    - uninstall
+  tags: [uninstall]
 
-- name: Remove the oracle OS user (and its home directory)
+- name: Unmount the /opt/oracle bind mount and drop it from fstab
+  mount:
+    path: "{{ oracle_base }}"
+    state: absent
+  tags: [uninstall]
+
+- name: Turn off and remove the extra swapfile
+  shell: |
+    if swapon --show=NAME --noheadings | grep -qx '{{ oracle_swapfile }}'; then swapoff {{ oracle_swapfile }} && echo OFF; fi
+  register: td_swap
+  changed_when: "'OFF' in td_swap.stdout"
+  tags: [uninstall]
+
+- name: Drop the swapfile from fstab
+  mount:
+    src: "{{ oracle_swapfile }}"
+    path: none
+    fstype: swap
+    state: absent
+  tags: [uninstall]
+
+- name: Delete Oracle directories and the swapfile (NOT /u01/stage)
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ oracle_bind_source }}"
+    - "{{ oracle_base }}"
+    - "{{ oracle_swapfile }}"
+  tags: [uninstall]
+
+- name: Remove the oracle OS user and its home
   user:
     name: "{{ oracle_user }}"
     state: absent
     remove: yes
-  failed_when: false
-  tags:
-    - uninstall
+    force: yes
+  tags: [uninstall]
 
-- name: Remove the oinstall/dba/oper groups
+- name: Remove the Oracle OS groups
   group:
     name: "{{ item }}"
     state: absent
   loop: "{{ [oracle_group] + oracle_extra_groups }}"
   failed_when: false
-  tags:
-    - uninstall
+  tags: [uninstall]
 
-- name: Remove deployment summary file
-  file:
-    path: "/tmp/oracle_deployment_{{ inventory_hostname }}.txt"
+- name: Remove the SID from /etc/oratab
+  lineinfile:
+    path: /etc/oratab
+    regexp: '^{{ oracle_sid }}:'
     state: absent
-  tags:
-    - uninstall
+  failed_when: false
+  tags: [uninstall]
 
-- name: Clear controller-side password-file relay directory (vm3 only, runs once)
+- name: Clear the controller-side password-file relay
   file:
     path: "{{ local_cert_relay_dir }}"
     state: absent
   delegate_to: localhost
   become: false
-  when: inventory_hostname == "vm3"
-  tags:
-    - uninstall
+  run_once: true
+  tags: [uninstall]
+
+- name: Confirm the host is bare (and the staged RPM survived)
+  shell: |
+    echo "rpms=$(rpm -qa | grep -c -E '^oracle-database' || true) user=$(id {{ oracle_user }} >/dev/null 2>&1 && echo present || echo gone)"
+    echo "opt_oracle=$(test -e {{ oracle_base }} && echo present || echo gone) u01_oracle=$(test -e {{ oracle_bind_source }} && echo present || echo gone)"
+    echo "staged_rpm=$(test -s {{ oracle_stage_dir }}/{{ oracle_rpm_name }} && echo kept || echo MISSING) u01_used=$(df -h {{ u01_mount }} | awk 'NR==2{print $3}')"
+  register: un_check
+  changed_when: false
+  tags: [uninstall]
+
+- name: Display uninstall result
+  debug:
+    msg: "{{ inventory_hostname }}: {{ un_check.stdout_lines | join(' | ') }}"
+  tags: [uninstall]
 ```
 
-The `deinstall` step is marked best-effort on purpose (`failed_when: false`,
-followed unconditionally by a forced `file: state=absent` on the same
-directories) — Oracle's deinstall tool is notoriously inconsistent about
-exit codes and prompts under true non-interactive automation, and `yes |`
-piping `y` at anything it asks is a blunt instrument. Treat the `debug`
-message's `rc` as informational; the directory removal that follows is what
-actually guarantees a clean host either way.
+There's no `deinstall` step any more: for an RPM install, `dnf remove` is the
+supported uninstall and runs the RPM's own scriptlets while `/opt/oracle` is still
+mounted. That's why the unmount comes after the package removal.
 
 ### 3. New: `python-fastapi-oracle-dg/ansible/playbooks/teardown.yml`
 
 ```yaml
 ---
-- name: Tear down the Data Guard broker configuration and both databases
+# Both hosts. reset-baseline = teardown.yml then uninstall.yml; rewind = teardown.yml then the full-dg sequence.
+- name: "LEVEL 1: remove the Data Guard config and both databases (keeps software, listener, OS prep)"
   hosts: oracle_servers
   become: yes
-  gather_facts: yes
-
-  pre_tasks:
-    - name: Check Oracle connectivity before teardown
-      become: yes
-      become_user: "{{ oracle_user }}"
-      shell: |
-        {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
-        SELECT 1 FROM dual;
-        EXIT;
-        EOF
-      environment:
-        ORACLE_HOME: "{{ oracle_home }}"
-        ORACLE_SID: "{{ oracle_sid }}"
-      register: connectivity_check
-      retries: 5
-      delay: 5
-      until: connectivity_check.rc == 0
-      changed_when: false
-      failed_when: false
-      tags:
-        - teardown
+  gather_facts: no
 
   tasks:
     - name: Run teardown tasks
       include_role:
         name: oracle_dg
         tasks_from: teardown.yml
-      when: connectivity_check.rc == 0
-      tags:
-        - teardown
 ```
 
 Same shape as the MSSQL plan's `teardown.yml` — the connectivity gate makes
@@ -434,18 +516,17 @@ sysdba` bequeath connection even though it can't serve normal queries.
 
 ```yaml
 ---
-- name: Remove Oracle entirely and return both hosts to a bare VM
+# Both hosts. reset-baseline = teardown.yml then uninstall.yml; rewind = teardown.yml then the full-dg sequence.
+- name: "LEVEL 2: deep wipe -- remove Oracle software, units, bind mount, swapfile, oracle user (keeps /u01 + staged RPM)"
   hosts: oracle_servers
   become: yes
-  gather_facts: yes
+  gather_facts: no
 
   tasks:
     - name: Run uninstall tasks
       include_role:
         name: oracle_dg
         tasks_from: uninstall.yml
-      tags:
-        - uninstall
 ```
 
 No connectivity gate, matching the MSSQL plan's `uninstall.yml` — it's
@@ -458,70 +539,91 @@ Add these methods to `AnsibleOracleDeployer` (near `deploy_full_dg`), reusing
 the existing `SequenceStepError` pattern from `_run_full_dg_sequence`:
 
 ```python
-def deploy_teardown(self, task_id: str) -> None:
-    self._run_task(task_id, lambda: self.ansible.run_playbook("teardown.yml", extra_vars=self._build_extra_vars()))
-
-def deploy_reset_baseline(self, task_id: str) -> None:
-    self._run_task(task_id, lambda: self.ansible.run_playbook("uninstall.yml", extra_vars=self._build_extra_vars()))
-
-def deploy_rewind(self, task_id: str) -> None:
-    self._run_task(task_id, self._run_rewind_sequence)
-
-def _run_rewind_sequence(self) -> Dict[str, object]:
-    results: Dict[str, object] = {}
-    results["teardown"] = self.ansible.run_playbook("teardown.yml", extra_vars=self._build_extra_vars())
-    if not results["teardown"]["success"]:
-        raise SequenceStepError("teardown step failed; see results.teardown for details", results)
-
-    results["reinstall_primary"] = self.ansible.run_playbook(
-        "site.yml",
-        limit="vm3",
-        extra_vars=self._build_extra_vars(),
+    # Ordered steps of the full build. Each playbook skips what's already done
+    # (RPM installed, prep applied, spfile present, standby already a standby,
+    # broker config present, flashback on, ...), so rerunning it -- or running it
+    # after a teardown -- only (re)creates what's missing.
+    FULL_DG_STEPS = (
+        ("site", "site.yml"),          # prep + RPM + listener + primary DB + DB auto-start unit
+        ("standby", "standby.yml"),    # RMAN active duplicate to vm4
+        ("dataguard", "dataguard.yml"),  # broker configuration + validate
+        ("dr_prep", "dr_prep.yml"),    # flashback, THREAD 1 SRLs, orcl_rw/orclpdb1_rw services
     )
-    if not results["reinstall_primary"]["success"]:
-        raise SequenceStepError("reinstall_primary step failed; see results.reinstall_primary for details", results)
 
-    return results
+    def _run_steps(self, steps, results: Dict[str, object]) -> Dict[str, object]:
+        """Run playbooks in order, stopping at the first failure (SequenceStepError keeps partial results)."""
+        for key, playbook in steps:
+            results[key] = self.ansible.run_playbook(playbook, extra_vars=self._build_extra_vars())
+            if not results[key]["success"]:
+                raise SequenceStepError(f"{key} step failed; see results.{key} for details", results)
+        return results
 
-def get_rewind_plan(self) -> Dict[str, object]:
-    """Static description of each destructive playbook -- not a live dry-run,
-    since these are shell/sqlplus/dgmgrl tasks that Ansible --check can't safely simulate."""
-    return {
-        "note": "Describes what each playbook does; not a live check-mode run.",
-        "teardown": {
-            "playbook": "teardown.yml",
-            "endpoint": "POST /api/v1/deploy/teardown",
-            "leaves_oracle_installed": True,
-            "steps": [
-                "Remove the Data Guard broker configuration (once, from vm3, before touching either database)",
-                "Cancel managed recovery and shut down the standby on vm4, then remove its database files directly",
-                "Delete the primary database on vm3 via dbca -deleteDatabase",
-                "Clear the controller-side password-file relay directory",
-            ],
-        },
-        "rewind": {
-            "playbooks": ["teardown.yml", "site.yml (limit vm3)"],
-            "endpoint": "POST /api/v1/deploy/rewind",
-            "leaves_oracle_installed": True,
-            "steps": [
-                "Everything in teardown, then",
-                "Re-run site.yml against vm3 only: reconfirm prep/software/listener and create a fresh primary database",
-                "Leaves vm3 with a clean primary and no broker configuration -- vm4 still has Oracle installed but no database -- ready to retry standby/dataguard",
-            ],
-        },
-        "reset-baseline": {
-            "playbook": "uninstall.yml",
-            "endpoint": "POST /api/v1/deploy/reset-baseline",
-            "leaves_oracle_installed": False,
-            "steps": [
-                "Stop the listener, shut down any running instance",
-                "Run Oracle's deinstall tool (best effort), then force-remove ORACLE_HOME/ORACLE_BASE/inventory/stage directories regardless",
-                "Remove the oracle OS user and oinstall/dba/oper groups",
-                "Clear the controller-side password-file relay directory (software/ on the controller is never touched)",
-                "Both hosts return to a bare VM -- call POST /api/v1/deploy/install to rebuild",
-            ],
-        },
-    }
+    def _run_full_dg_sequence(self) -> Dict[str, object]:
+        return self._run_steps(self.FULL_DG_STEPS, {})
+
+    # --- Reverse path: two levels, mirroring python-fastapi-mssql ---
+    # Level 1  teardown       : DG config + both databases gone, software kept.
+    #          rewind         : teardown, then the SAME full-dg steps (rebuild).
+    # Level 2  reset-baseline : teardown + uninstall -> bare VMs (+ /u01, staged RPM).
+    #          Rebuild from there with POST /deploy/full-dg.
+
+    def deploy_teardown(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self._run_steps((("teardown", "teardown.yml"),), {}))
+
+    def deploy_rewind(self, task_id: str) -> None:
+        self._run_task(task_id, self._run_rewind_sequence)
+
+    def _run_rewind_sequence(self) -> Dict[str, object]:
+        return self._run_steps((("teardown", "teardown.yml"),) + self.FULL_DG_STEPS, {})
+
+    def deploy_reset_baseline(self, task_id: str) -> None:
+        self._run_task(task_id, self._run_reset_baseline_sequence)
+
+    def _run_reset_baseline_sequence(self) -> Dict[str, object]:
+        return self._run_steps((("teardown", "teardown.yml"), ("uninstall", "uninstall.yml")), {})
+
+    def get_rewind_plan(self) -> Dict[str, object]:
+        """Static description of the reverse path (not a live check-mode run:
+        these are shell/sqlplus/dgmgrl tasks Ansible --check can't simulate)."""
+        return {
+            "note": "Describes what each endpoint does; not a live dry-run.",
+            "teardown": {
+                "level": 1,
+                "endpoint": "POST /api/v1/deploy/teardown",
+                "playbooks": ["teardown.yml"],
+                "removes": [
+                    "Broker configuration (REMOVE CONFIGURATION from whichever database is live PRIMARY)",
+                    "oracle-dg.service stopped + disabled (SHUTDOWN IMMEDIATE, then ABORT safety net)",
+                    "Both databases: OMF datafiles/redo/controlfiles (oradata), FRA, admin/adump",
+                    "ORACLE_HOME/dbs: spfile, pfile, password file, broker dr1/dr2*.dat, hc/lk files",
+                    "/etc/oratab SID line, /tmp summaries, controller password-file relay",
+                ],
+                "keeps": ["Oracle software (RPM)", "listener (running)", "OS prep", "/u01 + staged RPM",
+                          "oracle user (and its password)", "diagnostic logs (/opt/oracle/diag)", "API service"],
+            },
+            "rewind": {
+                "level": "1 + rebuild",
+                "endpoint": "POST /api/v1/deploy/rewind",
+                "playbooks": ["teardown.yml"] + [p for _, p in self.FULL_DG_STEPS],
+                "note": "Rebuild = the same steps as POST /deploy/full-dg; already-done steps (RPM, prep) are skipped.",
+            },
+            "reset_baseline": {
+                "level": 2,
+                "endpoint": "POST /api/v1/deploy/reset-baseline",
+                "playbooks": ["teardown.yml", "uninstall.yml"],
+                "removes": [
+                    "Everything teardown removes, plus:",
+                    "oracle-dg.service unit + /usr/local/bin/oracle-dg-ctl",
+                    "listener, Oracle EE RPM (dnf remove), oracle-database-preinstall-19c",
+                    "/opt/oracle bind mount (+ fstab), /u01/oracle (software leftovers, inventory, diag logs)",
+                    "/u01/swapfile (+ fstab), oracle user + 7 groups, /etc/oratab line",
+                ],
+                "keeps": ["/u01 disk and /u01/stage/<rpm> (needs an Oracle account to re-download)",
+                          "vault repos, firewalld 1521, SELinux permissive, THP kernel arg, /etc/hosts (prep re-applies)",
+                          "the API service on the controller"],
+                "then": "POST /api/v1/deploy/full-dg rebuilds from bare",
+            },
+        }
 ```
 
 ### 6. Edit: `python-fastapi-oracle-dg/app/routes/deploy.py`
@@ -529,85 +631,48 @@ def get_rewind_plan(self) -> Dict[str, object]:
 Add four routes (same try/except/logging shape as the existing ones):
 
 ```python
+# ---------------------------------------------------------------------------
+# Reverse path -- two levels, mirroring python-fastapi-mssql
+# (docs/guides/oracle-rewind-and-teardown-implementation.md)
+# ---------------------------------------------------------------------------
+
+@router.get("/rewind-plan")
+async def get_rewind_plan():
+    """What /teardown, /rewind and /reset-baseline remove and keep (static, read-only)."""
+    return deployer.get_rewind_plan()
+
+
 @router.post("/teardown")
 async def deploy_teardown(background_tasks: BackgroundTasks):
-    """Tear down the Data Guard broker configuration and both databases.
-
-    Leaves Oracle software and the listener installed and running on both
-    hosts. Safe to re-run.
-    """
-    logger.info("Received deployment request - Teardown")
-    try:
-        task_id = deployer.start_task("teardown")
-        background_tasks.add_task(deployer.deploy_teardown, task_id)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": "Teardown started",
-            "engine": "ansible",
-            "playbook": "teardown.yml",
-            "estimated_duration_minutes": 10,
-        }
-    except Exception as e:
-        logger.error(f"Error initiating teardown: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate teardown: {str(e)}")
+    """LEVEL 1: remove the Data Guard configuration and BOTH databases.
+    Keeps Oracle software, listener, OS prep, /u01 and the staged RPM. Rebuild: /full-dg."""
+    logger.info("Received deployment request - Teardown (level 1)")
+    task_id, body = _start_dr_task("teardown", playbook="teardown.yml",
+                                   message="Teardown started (DG config + both databases)", minutes=3)
+    background_tasks.add_task(deployer.deploy_teardown, task_id)
+    return body
 
 
 @router.post("/rewind")
 async def deploy_rewind(background_tasks: BackgroundTasks):
-    """Tear down the broker/both databases, then rebuild a fresh primary on vm3.
-
-    Leaves vm4 with Oracle installed but no database -- ready to retry
-    POST /deploy/standby then /deploy/dataguard from a clean primary.
-    """
-    logger.info("Received deployment request - Rewind")
-    try:
-        task_id = deployer.start_task("rewind")
-        background_tasks.add_task(deployer.deploy_rewind, task_id)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": "Rewind started",
-            "engine": "ansible",
-            "playbooks": ["teardown.yml", "site.yml"],
-            "estimated_duration_minutes": 45,
-        }
-    except Exception as e:
-        logger.error(f"Error initiating rewind: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate rewind: {str(e)}")
+    """LEVEL 1 + rebuild: teardown, then the same steps as /full-dg (site, standby,
+    dataguard, dr_prep). Already-installed software and OS prep are skipped."""
+    logger.info("Received deployment request - Rewind (teardown + full-dg)")
+    task_id, body = _start_dr_task("rewind", playbook="teardown.yml + full-dg steps",
+                                   message="Rewind started: teardown, then rebuild via the full-dg steps", minutes=35)
+    background_tasks.add_task(deployer.deploy_rewind, task_id)
+    return body
 
 
 @router.post("/reset-baseline")
 async def deploy_reset_baseline(background_tasks: BackgroundTasks):
-    """Uninstall Oracle entirely and return both hosts to a bare VM.
-
-    Does not reinstall -- call POST /api/v1/deploy/install afterward to rebuild.
-    """
-    logger.info("Received deployment request - Reset baseline")
-    try:
-        task_id = deployer.start_task("reset-baseline")
-        background_tasks.add_task(deployer.deploy_reset_baseline, task_id)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": "Reset to bare-VM baseline started",
-            "engine": "ansible",
-            "playbook": "uninstall.yml",
-            "estimated_duration_minutes": 15,
-        }
-    except Exception as e:
-        logger.error(f"Error initiating reset-baseline: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate reset-baseline: {str(e)}")
-
-
-@router.get("/rewind-plan")
-async def get_rewind_plan():
-    """Return the step-by-step plan for teardown/rewind/reset-baseline without executing anything."""
-    try:
-        return deployer.get_rewind_plan()
-    except Exception as e:
-        logger.error(f"Error retrieving rewind plan: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to retrieve rewind plan: {str(e)}")
+    """LEVEL 2: teardown + uninstall -> both VMs back to bare (keeps /u01 and the staged RPM).
+    Does not rebuild: call /full-dg afterwards."""
+    logger.info("Received deployment request - Reset baseline (level 2)")
+    task_id, body = _start_dr_task("reset-baseline", playbook="teardown.yml + uninstall.yml",
+                                   message="Reset to bare VMs started (teardown + uninstall)", minutes=8)
+    background_tasks.add_task(deployer.deploy_reset_baseline, task_id)
+    return body
 ```
 
 ### 7. Edit: `python-fastapi-oracle-dg/tests/test_api.py`
@@ -622,114 +687,144 @@ would genuinely shell out to `ansible-playbook` against the real inventory
 during `pytest`.
 
 ```python
-def test_rewind_plan_endpoint(client):
-    """GET-only, no side effects, safe to call in CI."""
-    response = client.get("/api/v1/deploy/rewind-plan")
-    assert response.status_code == 200
-    data = response.json()
-    assert "teardown" in data and "rewind" in data and "reset-baseline" in data
+def _fake_runner(calls, fail_on=None):
+    def run(playbook_name, **kwargs):
+        calls.append(playbook_name)
+        return {"success": playbook_name != fail_on, "playbook": playbook_name, "stdout": "", "stderr": ""}
+    return run
 
 
-def test_deploy_rewind_sequence_stops_on_teardown_failure(monkeypatch):
-    """Rewind must not attempt site.yml if teardown itself fails."""
+def test_full_dg_runs_all_four_steps_in_order(monkeypatch):
+    from app.deployer import AnsibleOracleDeployer
+
+    d = AnsibleOracleDeployer(); calls = []
+    monkeypatch.setattr(d.ansible, "run_playbook", _fake_runner(calls))
+    d._run_full_dg_sequence()
+    assert calls == ["site.yml", "standby.yml", "dataguard.yml", "dr_prep.yml"]
+
+
+def test_rewind_is_teardown_then_the_full_dg_steps(monkeypatch):
+    from app.deployer import AnsibleOracleDeployer
+
+    d = AnsibleOracleDeployer(); calls = []
+    monkeypatch.setattr(d.ansible, "run_playbook", _fake_runner(calls))
+    d._run_rewind_sequence()
+    assert calls == ["teardown.yml", "site.yml", "standby.yml", "dataguard.yml", "dr_prep.yml"]
+
+
+@pytest.mark.parametrize("sequence,expected", [
+    ("_run_rewind_sequence", ["teardown.yml"]),
+    ("_run_reset_baseline_sequence", ["teardown.yml"]),
+])
+def test_reverse_sequences_stop_when_teardown_fails(monkeypatch, sequence, expected):
+    """A failed teardown must never continue into a rebuild or an uninstall."""
     from app.deployer import AnsibleOracleDeployer, SequenceStepError
 
-    deployer = AnsibleOracleDeployer()
-    calls = []
+    d = AnsibleOracleDeployer(); calls = []
+    monkeypatch.setattr(d.ansible, "run_playbook", _fake_runner(calls, fail_on="teardown.yml"))
+    with pytest.raises(SequenceStepError):
+        getattr(d, sequence)()
+    assert calls == expected
 
-    def fake_run_playbook(playbook_name, tags=None, limit=None, extra_vars=None, skip_tags=None):
-        calls.append(playbook_name)
-        return {"success": False, "playbook": playbook_name, "stdout": "", "stderr": "boom"}
 
-    monkeypatch.setattr(deployer.ansible, "run_playbook", fake_run_playbook)
+def test_reset_baseline_is_teardown_then_uninstall_and_no_rebuild(monkeypatch):
+    from app.deployer import AnsibleOracleDeployer
 
-    try:
-        deployer._run_rewind_sequence()
-        assert False, "expected SequenceStepError"
-    except SequenceStepError:
-        pass
+    d = AnsibleOracleDeployer(); calls = []
+    monkeypatch.setattr(d.ansible, "run_playbook", _fake_runner(calls))
+    d._run_reset_baseline_sequence()
+    assert calls == ["teardown.yml", "uninstall.yml"]
 
-    assert calls == ["teardown.yml"]
+
+def test_rewind_plan_endpoint(client):
+    plan = client.get("/api/v1/deploy/rewind-plan").json()
+    assert plan["teardown"]["level"] == 1 and plan["reset_baseline"]["level"] == 2
+    assert plan["rewind"]["playbooks"][0] == "teardown.yml"
+    assert any("staged" in k or "rpm" in k.lower() for k in plan["reset_baseline"]["keeps"])
+
+
+@pytest.mark.parametrize("path", ["/api/v1/deploy/teardown", "/api/v1/deploy/rewind", "/api/v1/deploy/reset-baseline"])
+def test_reverse_endpoints_respect_the_409_guard(client, monkeypatch, path):
+    from app.routes import deploy as deploy_routes
+
+    monkeypatch.setattr(deploy_routes.deployer, "_history", [])
+    deploy_routes.deployer.start_task("site")   # stays queued
+    assert client.post(path).status_code == 409
+
+
+def test_uninstall_never_deletes_the_staged_rpm():
+    from pathlib import Path
+
+    text = Path("ansible/roles/oracle_dg/tasks/uninstall.yml").read_text()
+    deleted = text.split("Delete Oracle directories and the swapfile")[1].split("- name:")[0]
+    assert "oracle_stage_dir" not in deleted and "u01_mount" not in deleted
 ```
 
-### 8. Docs to update
+### 8. Docs updated
 
-- [`oracle-fastapi-build-from-scratch.md`](oracle-fastapi-build-from-scratch.md)
-  **Part 9 — Rerun it**: replace the paragraph starting "There's no
-  teardown/rewind/reset-baseline playbook for this build yet" with a pointer
-  to this document, the same way the MSSQL build guide's Part 9 now points
-  at its teardown/rewind doc instead of describing manual `deinstall` steps.
-- Once you have a `python-fastapi-oracle-dg/CHANGELOG.md`/`RUNBOOK.md` (this
-  build doesn't have either yet, unlike the MSSQL service) — add the
-  teardown/rewind/reset-baseline addition there too, matching the MSSQL
-  project's documentation shape once it exists.
+- [`oracle-fastapi-build-from-scratch.md`](oracle-fastapi-build-from-scratch.md):
+  Part 9 points here; build journal, lessons and tracker include the reverse path.
+- `GET /deploy/rewind-plan` is the in-API description (what each level removes and keeps).
 
-## Commands to run it yourself
+## Run it (from anywhere that can reach VM3:8001, or Swagger)
 
-All from `python-fastapi-oracle-dg/` unless noted, on VM1 (the controller).
-
-**1. Syntax-check the two new playbooks before touching real state:**
 ```bash
-cd python-fastapi-oracle-dg
-ansible-playbook -i ansible/inventory/hosts.ini ansible/playbooks/teardown.yml --syntax-check
-ansible-playbook -i ansible/inventory/hosts.ini ansible/playbooks/uninstall.yml --syntax-check
+B=http://192.168.70.131:8001/api/v1
+curl $B/deploy/rewind-plan | jq                 # what each level removes / keeps
+
+# Level 1: tear down DG + both databases, keep the software
+curl -X POST $B/deploy/teardown
+# ...or tear down and rebuild in one call (skips software/OS steps already done)
+curl -X POST $B/deploy/rewind                   # ~25 min
+
+# Level 2: back to bare VMs (keeps /u01 + /u01/stage/<rpm>), then rebuild from scratch
+curl -X POST $B/deploy/reset-baseline           # a few minutes
+curl -X POST $B/deploy/full-dg                  # prep + RPM install + DB + standby + DG + DR prep
+
+curl $B/deploy/status                           # poll; or GET /logs/latest?source=ansible
 ```
 
-**2. Run the new pytest cases (pure/mocked, no real ansible-playbook calls):**
-```bash
-source .venv/bin/activate
-pytest tests/test_api.py -v -k "rewind"
-```
+Watch on VM3: `tail -F ~/devops/my-devops-project/python-fastapi-oracle-dg/logs/ansible.log`.
+Each sequence stops at the first failed step: a failed teardown never
+continues into a rebuild or an uninstall. All three endpoints get the
+409 guard.
 
-**3. Restart the API so the new routes register** (uvicorn `--reload` should pick up the file changes automatically, but if it doesn't):
-```bash
-# Ctrl+C the running uvicorn, then:
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8001
-```
+After **level 2**, the oracle OS password is back to `ORACLE_PWD` (the user
+was recreated). Set your own again with `sudo passwd oracle`. After
+**level 1** it's untouched.
 
-**4. Exercise each endpoint individually and watch the log:**
-```bash
-curl http://localhost:8001/api/v1/deploy/rewind-plan | jq
-curl -X POST http://localhost:8001/api/v1/deploy/teardown
-tail -f logs/ansible.log        # watch it run
-curl http://localhost:8001/api/v1/deploy/history | jq '.executions[0]'
-```
+## Verification checklist (live, 2026-12-05)
 
-**5. The real proof — reset to bare VM, then rebuild straight through with no manual fixes:**
-```bash
-# Wipe both VMs back to bare state
-curl -X POST http://localhost:8001/api/v1/deploy/reset-baseline
-tail -f logs/ansible.log     # wait for it to finish; check history for status=success
-curl http://localhost:8001/api/v1/deploy/history | jq '.executions[0]'
-
-# Rebuild everything in one call: provision both, create primary, duplicate standby, configure DG
-curl -X POST http://localhost:8001/api/v1/deploy/full-dg
-tail -f logs/ansible.log
-curl http://localhost:8001/api/v1/deploy/history | jq '.executions[0]'
-```
-
-**6. Independently verify Data Guard is healthy** (don't just trust the playbook's own output):
-```bash
-# on vm3, as the oracle user
-dgmgrl sys/'<oracle_pwd>'@ORCL_P "SHOW CONFIGURATION VERBOSE"
-```
-Expect `PRIMARY` / `orcl_p` and `PHYSICAL STANDBY` / `orcl_s` both reporting
-`SUCCESS`, with `apply lag` at `0 seconds`.
-
-**7. Practice a mid-cycle rewind** (tear down the DG pair only, keep Oracle installed on both hosts, retry from a clean primary):
-```bash
-curl -X POST http://localhost:8001/api/v1/deploy/rewind
-tail -f logs/ansible.log
-curl -X POST http://localhost:8001/api/v1/deploy/standby
-curl -X POST http://localhost:8001/api/v1/deploy/dataguard
-```
-
-## Verification checklist
-
-- [ ] `--syntax-check` passes on both new playbooks
-- [ ] New pytest cases pass, no real `ansible-playbook` subprocess triggered by them
-- [ ] `GET /rewind-plan` returns the three sections with no side effects
-- [ ] `POST /teardown` on a host with an existing DG pair succeeds; re-running it immediately after (nothing left to tear down) also succeeds (idempotency)
-- [ ] `POST /reset-baseline` leaves `id oracle` failing (no such user) and `ORACLE_HOME` gone on both VMs
-- [ ] `POST /full-dg` after `reset-baseline` reaches a broker configuration reporting `SUCCESS` with `0 seconds` apply lag, with no manual SSH intervention
-- [ ] `POST /rewind` after a working DG pair leaves vm3 with a clean primary database and no broker configuration, confirmed via `dgmgrl ... "SHOW CONFIGURATION"` returning `ORA-16532: no Data Guard broker configuration is available` (or equivalent) and vm4 still having Oracle software installed but no database at `{{ oracle_home }}/dbs/spfile{{ oracle_sid }}.ora`
+- [x] `--syntax-check` passes on `teardown.yml`, `uninstall.yml`, `site.yml`, `prep.yml`.
+- [x] 33 pytest cases pass, no real `ansible-playbook` spawned by them:
+  order of `full-dg`/`rewind`/`reset-baseline`, stop-on-teardown-failure,
+  409 guard on all three, `rewind-plan`, uninstall never deletes the staged RPM.
+- [x] `GET /rewind-plan` returns the teardown / rewind / reset_baseline sections, no side effects.
+- [x] **`POST /rewind`** (2026-12-05 04:23): teardown 48 s (broker removed from
+  the live primary, 11–12 files/dirs per host, software kept). The rebuild's
+  `site` skipped prep/RPM/listener (31 s), dbca rebuilt the primary, then
+  **failed on vm4** (`oracle-dg-ctl status` exit 1 with no instance), and
+  the sequence stopped. Fixed (`858dd4a`).
+- [x] **`POST /full-dg` to continue** (reuse): site 40 s (dbca skipped,
+  primary present), standby 113 s, dataguard 62 s, dr_prep 31 s → **success in
+  260 s**.
+- [x] Teardown re-run on an empty pair → `changed=0` (idempotent).
+- [x] **`POST /reset-baseline` #1**: teardown OK, uninstall failed at `dnf
+  remove`: the EE RPM's `%preun` ran `chmod -R 777 /tmp` (restored to 1777 by
+  hand) and aborted on `deinstall -checkonly`. Fixed with `rpm -e --noscripts`
+  + a `/tmp` safety task (`0dd214e`).
+- [x] **`POST /reset-baseline` #2**: success in 60 s. Verified on both VMs:
+  no `oracle-database*` RPMs, `id oracle` → no such user, no oracle groups,
+  no `/opt/oracle` (mount or dir), fstab clean, no extra swap, no `oracle-dg`
+  units, `/tmp` 1777, **`/u01/stage/oracle-database-ee-19c-1.0-1.x86_64.rpm`
+  kept**, API service up.
+- [x] **`POST /full-dg` from bare VMs**: success in 98 min. site 94 min, of
+  which **dbca's seed restore took 1 h 14 min** (`restore complete, elapsed
+  time: 01:14:15`; it was about 1 min on earlier builds: VM disk I/O on the
+  host at the time, no errors). Then standby 120 s, dataguard 63 s, dr_prep
+  32 s, with no manual SSH steps.
+- [x] Independent check after the rebuild: broker `SUCCESS` (`orcl_p` primary,
+  `orcl_s` physical standby), Ready for Switchover: Yes, **no Insufficient
+  SRLs** (THREAD 1 built in), Flashback YES both sides, 4 THREAD 1 SRLs both,
+  `oracle-dg.service` enabled on both, transport/apply lag 0, SQL Developer
+  DG1–DG4 all OK (DG1/DG2 → `orcl_p` on VM3).
