@@ -219,6 +219,25 @@ reports `devops_VM1`). So every "controller-side" log below is a **local
 file on VM1 itself**, no SSH needed. VM2 (192.168.70.130) is the only
 genuinely separate/remote host, and its logs do require SSH.
 
+### SSMS on the Windows host (since 2026-12-05)
+
+SSMS 18 → **View → Registered Servers** → *Database Engine* →
+**`MSSQL_AG_Lab`**: `devops_VM1` (192.168.70.129, teal status bar) and
+`devops_VM2` (192.168.70.130, orange). Both use SQL login `sa`; you're asked
+for the password on first connect (tick "Remember password" if you like).
+- **AG view:** connect to the primary (VM1) → Object Explorer → **Always
+  On High Availability → Availability Groups → AG1 → right-click → Show
+  Dashboard**. It shows replica roles, synchronization state and data-loss
+  estimate. **Failover Wizard** is on the same menu (this lab uses the API's
+  `/failover`).
+- **Right-click the group → New Query** runs one query against both
+  instances at once (e.g. `SELECT @@SERVERNAME, role_desc FROM
+  sys.dm_hadr_availability_replica_states WHERE is_local = 1`).
+- The secondary's AdventureWorks shows *(Synchronized)* but can't be
+  expanded: AG1 has `ALLOW_CONNECTIONS = NO` for secondaries (lab default).
+- If SSMS was open when `RegSrvr.xml` was updated, restart it once. Backup:
+  `RegSrvr.xml.bak-20261205` in the same folder.
+
 ### The API service (since 2026-12-05)
 
 The API runs as **`mssql-api.service`** on VM1 and starts at boot. Don't

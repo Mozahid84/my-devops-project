@@ -1,6 +1,34 @@
 # FastAPI MSSQL Ansible Integration Change Log
 
-## API as a service, full concurrency guard, SELinux (2026-12-05)
+## VM housekeeping + SSMS (2026-12-05, later)
+
+- **VM1 root disk 75% → 53%** (8.4 GB free): removed six stale VS Code
+  Remote server builds (and a `.staging` leftover) from
+  `~/.vscode-server/cli/servers`, keeping the most recent one
+  (`Stable-2c33b50b…`, per `lru.json` and mtime). That alone was 4.9 GB.
+- **VM1 + VM2: 3 → 4 GB RAM** (`memsize = "4096"` in the `.vmx`, VMs off).
+- **Pending snapshot consolidation fixed on VM1 + VM2.** Both ran from
+  `devops_VMx-000001.vmdk` with `snapshot.needConsolidate = "TRUE"` and no
+  snapshots listed: a half-finished delete. VMs off, folders backed up first
+  to `D:\VMware VMs\_backup_20261205\` (verified byte-for-byte), then
+  `vmrun snapshot <vmx> pre-consolidate` + `vmrun deleteSnapshot <vmx>
+  pre-consolidate`. Deleting the snapshot made Workstation merge the whole
+  chain: the disk now points at the base `devops_VMx.vmdk`, the `-000001`
+  files are gone, and `needConsolidate` is cleared.
+- After power-on: 3.7 GB visible RAM on both, `mssql-server` active,
+  **AG1 back to PRIMARY/SECONDARY HEALTHY, AdventureWorks SYNCHRONIZED**,
+  `mssql-api.service` up by itself.
+- **SSMS 18** on the Windows host: a registered-server group
+  **`MSSQL_AG_Lab`** with `devops_VM1` (192.168.70.129, teal) and
+  `devops_VM2` (192.168.70.130, orange), SQL login `sa`, password not
+  stored. Added to `%APPDATA%\Microsoft\SQL Server Management Studio\RegSrvr.xml`
+  (original kept as `RegSrvr.xml.bak-20261205`). Verified from Windows:
+  `sqlcmd` logins to both (`devops_VM1 … AG role: PRIMARY`, `devops_VM2 …
+  SECONDARY`), port 1433 reachable.
+- Noted, not changed: AG1 replicas use `SECONDARY_ROLE(ALLOW_CONNECTIONS =
+  NO)`, so the secondary's databases can't be browsed. No AG listener and no
+  AWX work, per decision (lab).
+
 Applied live on VM1/VM2 after they were powered back on. Ported from
 `python-fastapi-oracle-dg`, where the same issues were found first.
 

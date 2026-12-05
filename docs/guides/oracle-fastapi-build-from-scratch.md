@@ -3426,6 +3426,12 @@ refer to "Bugs fixed" above.
   expand such a disk. **Adding a new disk works** even in that state, and
   for Oracle a separate `/u01` disk is the better layout anyway. Still to do:
   consolidate via Snapshot Manager.
+- **Fixing `needConsolidate` without the GUI** (done on MSSQL VM1/VM2,
+  2026-12-05): with the VM off and its folder backed up, run `vmrun -T ws
+  snapshot <vmx> pre-consolidate`, then `vmrun -T ws deleteSnapshot <vmx>
+  pre-consolidate`. Deleting the snapshot makes Workstation merge the whole
+  chain: the disk points at the base `.vmdk` again, the `-000001` files are
+  gone, and the flag is cleared. VM3/VM4 still need this (tracker #3).
 - `vmrun` (`C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe -T ws`)
   handles `list`, `getGuestIPAddress -wait`, `start … nogui`.
   `vmware-vdiskmanager.exe` creates disks. Edit the `.vmx` only while the VM
@@ -3677,8 +3683,8 @@ refer to "Bugs fixed" above.
 | # | Item | Status | Notes |
 |---|---|---|---|
 | 1 | Set the `oracle` OS password on VM3/VM4 | ✅ done | set by the user; `passwd -S` = PS on both (2026-12-04) |
-| 2 | Pull MSSQL FastAPI fixes onto VM1 and restart its uvicorn | ☐ open | `c568a42`; VM1 currently off |
-| 3 | Consolidate the pending VMware snapshot on VM3/VM4 | ☐ open | Snapshot Manager → consolidate; not blocking |
+| 2 | Pull MSSQL FastAPI fixes onto VM1 and restart its uvicorn | ✅ done | 2026-12-05: pulled, `mssql-api.service` (SELinux `bin_t` fix), full 409 guard; VM1/VM2 4 GB + consolidated; SSMS group `MSSQL_AG_Lab` (see MSSQL CHANGELOG) |
+| 3 | Consolidate the pending VMware snapshot on VM3/VM4 | ☐ open | method proven on VM1/VM2 (2026-12-05): VM off, back up the folder, `vmrun snapshot` + `deleteSnapshot`; not blocking |
 | 4 | Auto-start DB + listener (+ API) on reboot | ✅ done | `oracle-dg.service` (role-aware) both hosts, `oracle-dg-api.service` on VM3; verified by rebooting VM4 as primary and VM3 as standby |
 | 5 | Switchover/failover endpoints + live drill | ✅ done | switchover ×4, guard refusal, **forced failover (40 s) + reinstate (70 s) drill passed with zero data loss** |
 | 6 | Teardown / rewind / reset-baseline for the RPM install | ✅ done | level 1 `/teardown` + `/rewind`, level 2 `/reset-baseline`, rebuild via `/full-dg`; all run live 2026-12-05 |
