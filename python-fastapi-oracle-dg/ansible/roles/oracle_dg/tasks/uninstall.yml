@@ -1,0 +1,156 @@
+---
+# LEVEL 2 (deep wipe), run AFTER teardown.yml (reset-baseline chains them):
+# return both hosts to "bare VM + data disk". Rebuild with POST /deploy/full-dg.
+#
+# Removes: oracle-dg.service + control script, listener, Oracle EE RPM and
+#   oracle-database-preinstall-19c, the /opt/oracle bind mount (fstab too),
+#   everything under /u01/oracle (software leftovers, inventory, diag logs),
+#   the /u01/swapfile (fstab too), the oracle user + its 7 groups, /etc/oratab line.
+# KEEPS (deliberately):
+#   - /u01 itself and /u01/stage/<rpm>: the 2.7 GB RPM needs an Oracle account
+#     to download, so it's never deleted (the original plan's "software/ is
+#     never touched" rule, applied to where the RPM actually lives).
+#   - CentOS vault repo fix, firewalld 1521, SELinux permissive, THP-off
+#     kernel arg, /etc/hosts entries: harmless on an Oracle-less VM, and
+#     prep.yml re-applies them idempotently.
+#   - The API unit on the controller (it's running this playbook).
+# Replaces the zip-era `deinstall` tool: for an RPM install, `dnf remove` is
+# the supported uninstall.
+
+- name: Stop and disable oracle-dg.service
+  systemd:
+    name: oracle-dg.service
+    state: stopped
+    enabled: no
+  failed_when: false
+  tags: [uninstall]
+
+- name: Stop the listener and any instance
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/lsnrctl stop {{ listener_name }} >/dev/null 2>&1
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF' >/dev/null 2>&1
+    SHUTDOWN ABORT;
+    EXIT;
+    EOF
+    true
+  environment:
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  changed_when: false
+  failed_when: false
+  tags: [uninstall]
+
+- name: Kill anything still running as oracle (userdel refuses otherwise)
+  shell: pkill -9 -u {{ oracle_user }} && echo KILLED || true
+  register: td_kill
+  changed_when: "'KILLED' in td_kill.stdout"
+  tags: [uninstall]
+
+- name: Remove the auto-start unit and control script
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/oracle-dg.service
+    - /usr/local/bin/oracle-dg-ctl
+  register: td_units
+  tags: [uninstall]
+
+- name: Reload systemd
+  systemd:
+    daemon_reload: yes
+  when: td_units is changed
+  tags: [uninstall]
+
+- name: Remove the Oracle EE RPM (supported uninstall for an RPM install)
+  dnf:
+    name: "{{ oracle_rpm_package }}"
+    state: absent
+  tags: [uninstall]
+
+- name: Remove oracle-database-preinstall-19c (takes its sysctl/limits files with it)
+  dnf:
+    name: oracle-database-preinstall-19c
+    state: absent
+  tags: [uninstall]
+
+- name: Unmount the /opt/oracle bind mount and drop it from fstab
+  mount:
+    path: "{{ oracle_base }}"
+    state: absent
+  tags: [uninstall]
+
+- name: Turn off and remove the extra swapfile
+  shell: |
+    if swapon --show=NAME --noheadings | grep -qx '{{ oracle_swapfile }}'; then swapoff {{ oracle_swapfile }} && echo OFF; fi
+  register: td_swap
+  changed_when: "'OFF' in td_swap.stdout"
+  tags: [uninstall]
+
+- name: Drop the swapfile from fstab
+  mount:
+    src: "{{ oracle_swapfile }}"
+    path: none
+    fstype: swap
+    state: absent
+  tags: [uninstall]
+
+- name: Delete Oracle directories and the swapfile (NOT /u01/stage)
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ oracle_bind_source }}"
+    - "{{ oracle_base }}"
+    - "{{ oracle_swapfile }}"
+  tags: [uninstall]
+
+- name: Remove the oracle OS user and its home
+  user:
+    name: "{{ oracle_user }}"
+    state: absent
+    remove: yes
+    force: yes
+  tags: [uninstall]
+
+- name: Remove the Oracle OS groups
+  group:
+    name: "{{ item }}"
+    state: absent
+  loop: "{{ [oracle_group] + oracle_extra_groups }}"
+  failed_when: false
+  tags: [uninstall]
+
+- name: Remove the SID from /etc/oratab
+  lineinfile:
+    path: /etc/oratab
+    regexp: '^{{ oracle_sid }}:'
+    state: absent
+  failed_when: false
+  tags: [uninstall]
+
+- name: Clear the controller-side password-file relay
+  file:
+    path: "{{ local_cert_relay_dir }}"
+    state: absent
+  delegate_to: localhost
+  become: false
+  run_once: true
+  tags: [uninstall]
+
+- name: Confirm the host is bare (and the staged RPM survived)
+  shell: |
+    echo "rpms=$(rpm -qa | grep -c -E '^oracle-database' || true) user=$(id {{ oracle_user }} >/dev/null 2>&1 && echo present || echo gone)"
+    echo "opt_oracle=$(test -e {{ oracle_base }} && echo present || echo gone) u01_oracle=$(test -e {{ oracle_bind_source }} && echo present || echo gone)"
+    echo "staged_rpm=$(test -s {{ oracle_stage_dir }}/{{ oracle_rpm_name }} && echo kept || echo MISSING) u01_used=$(df -h {{ u01_mount }} | awk 'NR==2{print $3}')"
+  register: un_check
+  changed_when: false
+  tags: [uninstall]
+
+- name: Display uninstall result
+  debug:
+    msg: "{{ inventory_hostname }}: {{ un_check.stdout_lines | join(' | ') }}"
+  tags: [uninstall]

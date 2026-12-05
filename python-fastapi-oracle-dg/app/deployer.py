@@ -151,21 +151,91 @@ class AnsibleOracleDeployer:
     def deploy_full_dg(self, task_id: str) -> None:
         self._run_task(task_id, self._run_full_dg_sequence)
 
-    def _run_full_dg_sequence(self) -> Dict[str, object]:
-        results: Dict[str, object] = {}
-        results["site"] = self.ansible.run_playbook("site.yml", extra_vars=self._build_extra_vars())
-        if not results["site"]["success"]:
-            raise SequenceStepError("site step failed; see results.site for details", results)
+    # Ordered steps of the full build. Each playbook skips what's already done
+    # (RPM installed, prep applied, spfile present, standby already a standby,
+    # broker config present, flashback on, ...), so rerunning it -- or running it
+    # after a teardown -- only (re)creates what's missing.
+    FULL_DG_STEPS = (
+        ("site", "site.yml"),          # prep + RPM + listener + primary DB + DB auto-start unit
+        ("standby", "standby.yml"),    # RMAN active duplicate to vm4
+        ("dataguard", "dataguard.yml"),  # broker configuration + validate
+        ("dr_prep", "dr_prep.yml"),    # flashback, THREAD 1 SRLs, orcl_rw/orclpdb1_rw services
+    )
 
-        results["standby"] = self.ansible.run_playbook("standby.yml", extra_vars=self._build_extra_vars())
-        if not results["standby"]["success"]:
-            raise SequenceStepError("standby step failed; see results.standby for details", results)
-
-        results["dataguard"] = self.ansible.run_playbook("dataguard.yml", extra_vars=self._build_extra_vars())
-        if not results["dataguard"]["success"]:
-            raise SequenceStepError("dataguard step failed; see results.dataguard for details", results)
-
+    def _run_steps(self, steps, results: Dict[str, object]) -> Dict[str, object]:
+        """Run playbooks in order, stopping at the first failure (SequenceStepError keeps partial results)."""
+        for key, playbook in steps:
+            results[key] = self.ansible.run_playbook(playbook, extra_vars=self._build_extra_vars())
+            if not results[key]["success"]:
+                raise SequenceStepError(f"{key} step failed; see results.{key} for details", results)
         return results
+
+    def _run_full_dg_sequence(self) -> Dict[str, object]:
+        return self._run_steps(self.FULL_DG_STEPS, {})
+
+    # --- Reverse path: two levels, mirroring python-fastapi-mssql ---
+    # Level 1  teardown       : DG config + both databases gone, software kept.
+    #          rewind         : teardown, then the SAME full-dg steps (rebuild).
+    # Level 2  reset-baseline : teardown + uninstall -> bare VMs (+ /u01, staged RPM).
+    #          Rebuild from there with POST /deploy/full-dg.
+
+    def deploy_teardown(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self._run_steps((("teardown", "teardown.yml"),), {}))
+
+    def deploy_rewind(self, task_id: str) -> None:
+        self._run_task(task_id, self._run_rewind_sequence)
+
+    def _run_rewind_sequence(self) -> Dict[str, object]:
+        return self._run_steps((("teardown", "teardown.yml"),) + self.FULL_DG_STEPS, {})
+
+    def deploy_reset_baseline(self, task_id: str) -> None:
+        self._run_task(task_id, self._run_reset_baseline_sequence)
+
+    def _run_reset_baseline_sequence(self) -> Dict[str, object]:
+        return self._run_steps((("teardown", "teardown.yml"), ("uninstall", "uninstall.yml")), {})
+
+    def get_rewind_plan(self) -> Dict[str, object]:
+        """Static description of the reverse path (not a live check-mode run:
+        these are shell/sqlplus/dgmgrl tasks Ansible --check can't simulate)."""
+        return {
+            "note": "Describes what each endpoint does; not a live dry-run.",
+            "teardown": {
+                "level": 1,
+                "endpoint": "POST /api/v1/deploy/teardown",
+                "playbooks": ["teardown.yml"],
+                "removes": [
+                    "Broker configuration (REMOVE CONFIGURATION from whichever database is live PRIMARY)",
+                    "oracle-dg.service stopped + disabled (SHUTDOWN IMMEDIATE, then ABORT safety net)",
+                    "Both databases: OMF datafiles/redo/controlfiles (oradata), FRA, admin/adump",
+                    "ORACLE_HOME/dbs: spfile, pfile, password file, broker dr1/dr2*.dat, hc/lk files",
+                    "/etc/oratab SID line, /tmp summaries, controller password-file relay",
+                ],
+                "keeps": ["Oracle software (RPM)", "listener (running)", "OS prep", "/u01 + staged RPM",
+                          "oracle user (and its password)", "diagnostic logs (/opt/oracle/diag)", "API service"],
+            },
+            "rewind": {
+                "level": "1 + rebuild",
+                "endpoint": "POST /api/v1/deploy/rewind",
+                "playbooks": ["teardown.yml"] + [p for _, p in self.FULL_DG_STEPS],
+                "note": "Rebuild = the same steps as POST /deploy/full-dg; already-done steps (RPM, prep) are skipped.",
+            },
+            "reset_baseline": {
+                "level": 2,
+                "endpoint": "POST /api/v1/deploy/reset-baseline",
+                "playbooks": ["teardown.yml", "uninstall.yml"],
+                "removes": [
+                    "Everything teardown removes, plus:",
+                    "oracle-dg.service unit + /usr/local/bin/oracle-dg-ctl",
+                    "listener, Oracle EE RPM (dnf remove), oracle-database-preinstall-19c",
+                    "/opt/oracle bind mount (+ fstab), /u01/oracle (software leftovers, inventory, diag logs)",
+                    "/u01/swapfile (+ fstab), oracle user + 7 groups, /etc/oratab line",
+                ],
+                "keeps": ["/u01 disk and /u01/stage/<rpm> (needs an Oracle account to re-download)",
+                          "vault repos, firewalld 1521, SELinux permissive, THP kernel arg, /etc/hosts (prep re-applies)",
+                          "the API service on the controller"],
+                "then": "POST /api/v1/deploy/full-dg rebuilds from bare",
+            },
+        }
 
     def get_hosts(self) -> Dict:
         return {

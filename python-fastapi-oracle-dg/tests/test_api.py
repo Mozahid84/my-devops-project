@@ -172,3 +172,76 @@ def test_dr_playbooks_exist_and_require_single_target():
         assert "ansible_play_hosts_all | length == 1" in text
         assert Path(f"ansible/roles/oracle_dg/tasks/{name}.yml").exists()
     assert Path("ansible/playbooks/dr_prep.yml").exists()
+
+
+def _fake_runner(calls, fail_on=None):
+    def run(playbook_name, **kwargs):
+        calls.append(playbook_name)
+        return {"success": playbook_name != fail_on, "playbook": playbook_name, "stdout": "", "stderr": ""}
+    return run
+
+
+def test_full_dg_runs_all_four_steps_in_order(monkeypatch):
+    from app.deployer import AnsibleOracleDeployer
+
+    d = AnsibleOracleDeployer(); calls = []
+    monkeypatch.setattr(d.ansible, "run_playbook", _fake_runner(calls))
+    d._run_full_dg_sequence()
+    assert calls == ["site.yml", "standby.yml", "dataguard.yml", "dr_prep.yml"]
+
+
+def test_rewind_is_teardown_then_the_full_dg_steps(monkeypatch):
+    from app.deployer import AnsibleOracleDeployer
+
+    d = AnsibleOracleDeployer(); calls = []
+    monkeypatch.setattr(d.ansible, "run_playbook", _fake_runner(calls))
+    d._run_rewind_sequence()
+    assert calls == ["teardown.yml", "site.yml", "standby.yml", "dataguard.yml", "dr_prep.yml"]
+
+
+@pytest.mark.parametrize("sequence,expected", [
+    ("_run_rewind_sequence", ["teardown.yml"]),
+    ("_run_reset_baseline_sequence", ["teardown.yml"]),
+])
+def test_reverse_sequences_stop_when_teardown_fails(monkeypatch, sequence, expected):
+    """A failed teardown must never continue into a rebuild or an uninstall."""
+    from app.deployer import AnsibleOracleDeployer, SequenceStepError
+
+    d = AnsibleOracleDeployer(); calls = []
+    monkeypatch.setattr(d.ansible, "run_playbook", _fake_runner(calls, fail_on="teardown.yml"))
+    with pytest.raises(SequenceStepError):
+        getattr(d, sequence)()
+    assert calls == expected
+
+
+def test_reset_baseline_is_teardown_then_uninstall_and_no_rebuild(monkeypatch):
+    from app.deployer import AnsibleOracleDeployer
+
+    d = AnsibleOracleDeployer(); calls = []
+    monkeypatch.setattr(d.ansible, "run_playbook", _fake_runner(calls))
+    d._run_reset_baseline_sequence()
+    assert calls == ["teardown.yml", "uninstall.yml"]
+
+
+def test_rewind_plan_endpoint(client):
+    plan = client.get("/api/v1/deploy/rewind-plan").json()
+    assert plan["teardown"]["level"] == 1 and plan["reset_baseline"]["level"] == 2
+    assert plan["rewind"]["playbooks"][0] == "teardown.yml"
+    assert any("staged" in k or "rpm" in k.lower() for k in plan["reset_baseline"]["keeps"])
+
+
+@pytest.mark.parametrize("path", ["/api/v1/deploy/teardown", "/api/v1/deploy/rewind", "/api/v1/deploy/reset-baseline"])
+def test_reverse_endpoints_respect_the_409_guard(client, monkeypatch, path):
+    from app.routes import deploy as deploy_routes
+
+    monkeypatch.setattr(deploy_routes.deployer, "_history", [])
+    deploy_routes.deployer.start_task("site")   # stays queued
+    assert client.post(path).status_code == 409
+
+
+def test_uninstall_never_deletes_the_staged_rpm():
+    from pathlib import Path
+
+    text = Path("ansible/roles/oracle_dg/tasks/uninstall.yml").read_text()
+    deleted = text.split("Delete Oracle directories and the swapfile")[1].split("- name:")[0]
+    assert "oracle_stage_dir" not in deleted and "u01_mount" not in deleted

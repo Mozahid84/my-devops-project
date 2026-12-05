@@ -1,0 +1,12 @@
+---
+# Both hosts. reset-baseline = teardown.yml then uninstall.yml; rewind = teardown.yml then the full-dg sequence.
+- name: "LEVEL 2: deep wipe -- remove Oracle software, units, bind mount, swapfile, oracle user (keeps /u01 + staged RPM)"
+  hosts: oracle_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run uninstall tasks
+      include_role:
+        name: oracle_dg
+        tasks_from: uninstall.yml

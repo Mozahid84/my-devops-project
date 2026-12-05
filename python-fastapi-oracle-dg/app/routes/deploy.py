@@ -126,7 +126,8 @@ async def deploy_dataguard(background_tasks: BackgroundTasks):
 
 @router.post("/full-dg")
 async def deploy_full_dg(background_tasks: BackgroundTasks):
-    """Run the whole build in sequence: provision + primary DB, duplicate standby, configure Data Guard."""
+    """Run the whole build in sequence: provision + primary DB, duplicate standby, configure Data Guard, DR prep.
+    Idempotent: steps already done are skipped, so it also rebuilds after /teardown or /reset-baseline."""
     logger.info("Received deployment request - Full Data Guard workflow")
     try:
         task_id = deployer.start_task("full-dg")
@@ -136,11 +137,12 @@ async def deploy_full_dg(background_tasks: BackgroundTasks):
             "task_id": task_id,
             "message": "Full Oracle Data Guard build started",
             "engine": "ansible",
-            "playbooks": ["site.yml", "standby.yml", "dataguard.yml"],
+            "playbooks": [p for _, p in deployer.FULL_DG_STEPS],
             "operations": [
-                "Provision vm3 + vm4, create primary database (vm3)",
+                "Provision vm3 + vm4, create primary database (vm3) -- skips anything already installed",
                 "Duplicate standby database from primary (vm4)",
                 "Configure and enable the Data Guard broker",
+                "DR prep: flashback ON, THREAD 1 standby redo logs, orcl_rw/orclpdb1_rw services",
             ],
             "estimated_duration_minutes": 120,
         }
@@ -283,4 +285,49 @@ async def deploy_reinstate(background_tasks: BackgroundTasks, target: str):
     task_id, body = _start_dr_task(f"reinstate-{target}", playbook="reinstate.yml", target=target,
                                    message=f"Reinstate of {target} started", minutes=5)
     background_tasks.add_task(deployer.deploy_reinstate, task_id, target)
+    return body
+
+
+
+# ---------------------------------------------------------------------------
+# Reverse path -- two levels, mirroring python-fastapi-mssql
+# (docs/guides/oracle-rewind-and-teardown-implementation.md)
+# ---------------------------------------------------------------------------
+
+@router.get("/rewind-plan")
+async def get_rewind_plan():
+    """What /teardown, /rewind and /reset-baseline remove and keep (static, read-only)."""
+    return deployer.get_rewind_plan()
+
+
+@router.post("/teardown")
+async def deploy_teardown(background_tasks: BackgroundTasks):
+    """LEVEL 1: remove the Data Guard configuration and BOTH databases.
+    Keeps Oracle software, listener, OS prep, /u01 and the staged RPM. Rebuild: /full-dg."""
+    logger.info("Received deployment request - Teardown (level 1)")
+    task_id, body = _start_dr_task("teardown", playbook="teardown.yml",
+                                   message="Teardown started (DG config + both databases)", minutes=3)
+    background_tasks.add_task(deployer.deploy_teardown, task_id)
+    return body
+
+
+@router.post("/rewind")
+async def deploy_rewind(background_tasks: BackgroundTasks):
+    """LEVEL 1 + rebuild: teardown, then the same steps as /full-dg (site, standby,
+    dataguard, dr_prep). Already-installed software and OS prep are skipped."""
+    logger.info("Received deployment request - Rewind (teardown + full-dg)")
+    task_id, body = _start_dr_task("rewind", playbook="teardown.yml + full-dg steps",
+                                   message="Rewind started: teardown, then rebuild via the full-dg steps", minutes=35)
+    background_tasks.add_task(deployer.deploy_rewind, task_id)
+    return body
+
+
+@router.post("/reset-baseline")
+async def deploy_reset_baseline(background_tasks: BackgroundTasks):
+    """LEVEL 2: teardown + uninstall -> both VMs back to bare (keeps /u01 and the staged RPM).
+    Does not rebuild: call /full-dg afterwards."""
+    logger.info("Received deployment request - Reset baseline (level 2)")
+    task_id, body = _start_dr_task("reset-baseline", playbook="teardown.yml + uninstall.yml",
+                                   message="Reset to bare VMs started (teardown + uninstall)", minutes=8)
+    background_tasks.add_task(deployer.deploy_reset_baseline, task_id)
     return body

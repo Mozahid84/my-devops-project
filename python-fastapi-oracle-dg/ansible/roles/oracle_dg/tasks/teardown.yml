@@ -1,0 +1,146 @@
+---
+# LEVEL 1 teardown: remove the Data Guard configuration and BOTH databases.
+# Keeps: Oracle software (RPM), listener (running), OS prep, /u01, the staged
+# RPM, the oracle user. Rebuild with POST /deploy/full-dg (or /rewind, which
+# chains teardown + full-dg). Safe to re-run on a host with no database.
+#
+# Differences from the original plan (oracle-rewind-and-teardown-implementation.md):
+# - Roles may have been swapped by switchover/failover, so the broker
+#   configuration is removed from whichever database is LIVE primary, not
+#   assumed to be vm3.
+# - Both databases are removed the same way (stop -> delete files), not dbca on
+#   the primary + manual on the standby: OMF layout, broker dr*.dat files and
+#   the /etc/oratab line all have to go, or a rebuilt primary reads the old
+#   broker config (dg_broker_start=TRUE) and dbca refuses the SID.
+# - oracle-dg.service (OS auto-start) is stopped and disabled so a reboot
+#   doesn't try to start a deleted database; site.yml re-enables it.
+# - Diagnostic logs (/opt/oracle/diag) are KEPT for review; uninstall removes them.
+
+- name: Read the live instance state and role
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT 'STATE=' || i.status || '|ROLE=' || d.database_role FROM v$instance i, v$database d;
+    EXIT;
+    EOF
+  environment: &oracle_env
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  register: td_state
+  changed_when: false
+  failed_when: false
+  tags: [teardown]
+
+- name: Show what was found
+  debug:
+    msg: "{{ inventory_hostname }}: {{ (td_state.stdout | trim) if 'STATE=' in td_state.stdout else 'no running instance' }}"
+  tags: [teardown]
+
+# One dgmgrl command on the primary updates the broker metadata of both
+# members, so it must run while both are still up -- before any shutdown.
+# The linear strategy finishes this task on all hosts before the next starts.
+- name: Remove the broker configuration (from the live primary)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ ((oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name)) | upper }}
+    "REMOVE CONFIGURATION"
+  environment: *oracle_env
+  register: td_broker
+  changed_when: "'Removed configuration' in td_broker.stdout"
+  failed_when: false
+  when: "'ROLE=PRIMARY' in td_state.stdout"
+  tags: [teardown]
+
+- name: Stop and disable OS auto-start (oracle-dg.service = SHUTDOWN IMMEDIATE)
+  systemd:
+    name: oracle-dg.service
+    state: stopped
+    enabled: no
+  failed_when: false
+  tags: [teardown]
+
+- name: Make sure no instance is left running (SHUTDOWN ABORT safety net)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SHUTDOWN ABORT;
+    EXIT;
+    EOF
+  environment: *oracle_env
+  changed_when: false
+  failed_when: false
+  tags: [teardown]
+
+- name: Find this database's files in ORACLE_HOME/dbs (spfile, pfile, password file, broker config, locks)
+  find:
+    paths: "{{ oracle_home }}/dbs"
+    patterns:
+      - "spfile{{ oracle_sid }}.ora"
+      - "init{{ oracle_sid }}.ora"
+      - "orapw{{ oracle_sid }}"
+      - "dr1*.dat"
+      - "dr2*.dat"
+      - "hc_{{ oracle_sid }}.dat"
+      - "lk*"
+      - "snapcf_{{ oracle_sid }}.f"
+  register: td_dbs_files
+  tags: [teardown]
+
+- name: Find datafiles, FRA and admin (audit) directories
+  find:
+    paths:
+      - "{{ db_data_dir }}"
+      - "{{ db_fra_dir }}"
+      - "{{ oracle_base }}/admin"
+    file_type: any
+  register: td_db_dirs
+  tags: [teardown]
+
+- name: Delete the database files
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ (td_dbs_files.files + td_db_dirs.files) | map(attribute='path') | list }}"
+  tags: [teardown]
+
+- name: Remove the SID from /etc/oratab (dbca refuses an existing SID)
+  lineinfile:
+    path: /etc/oratab
+    regexp: '^{{ oracle_sid }}:'
+    state: absent
+  failed_when: false
+  tags: [teardown]
+
+- name: Remove the deployment summary
+  file:
+    path: "/tmp/oracle_deployment_{{ inventory_hostname }}.txt"
+    state: absent
+  tags: [teardown]
+
+- name: Clear the controller-side password-file relay
+  file:
+    path: "{{ local_cert_relay_dir }}"
+    state: absent
+  delegate_to: localhost
+  become: false
+  run_once: true
+  tags: [teardown]
+
+- name: Confirm nothing is left
+  shell: |
+    echo "instances=$(pgrep -c -f '[o]ra_pmon_' || true)"
+    echo "oradata=$(ls -A {{ db_data_dir }} 2>/dev/null | wc -l) fra=$(ls -A {{ db_fra_dir }} 2>/dev/null | wc -l)"
+    echo "listener=$(pgrep -c -f '[t]nslsnr' || true) software=$(test -x {{ oracle_home }}/bin/sqlplus && echo kept || echo missing)"
+  register: td_check
+  changed_when: false
+  tags: [teardown]
+
+- name: Display teardown result
+  debug:
+    msg: "{{ inventory_hostname }}: broker={{ 'removed' if (td_broker is changed) else ('n/a' if td_broker is skipped else (td_broker.stdout | default('') | trim)) }} | removed {{ (td_dbs_files.files + td_db_dirs.files) | length }} file(s)/dir(s) | {{ td_check.stdout_lines | join(' | ') }}"
+  tags: [teardown]
