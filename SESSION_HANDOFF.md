@@ -1,41 +1,84 @@
-# Session Handoff: FastAPI + Ansible MSSQL Lab
+# Session Handoff: DevOps DB labs (MSSQL AG + Oracle Data Guard)
 
-This note captures the state of the work so the project can be resumed from the VM1 Remote SSH session without losing context.
+Last updated **2026-12-05**. Start here when picking the work up in a new
+Claude Code session (any shell). Detailed history lives in the guides linked
+below. This file is the map.
 
-## Current status
-- The repository is available on VM1 at `/home/devops/devops/my-devops-project`.
-- Remote SSH host is configured as `vm1-remote`.
-- The FastAPI project folder is `/home/devops/devops/my-devops-project/python-fastapi-mssql`.
-- A Python virtual environment was created at `/home/devops/devops/my-devops-project/python-fastapi-mssql/.venv`.
-- The test suite was verified from VM1 with `5 passed`.
+## Resume in a new terminal (PowerShell or anything else)
 
-## What was completed in this session
-1. Refactored the FastAPI service so it orchestrates Ansible-based deployment workflows.
-2. Added deployment routes and status/history support for install, backup/restore, and Always On flows.
-3. Configured the VM inventory and SSH settings for the MSSQL lab hosts.
-4. Installed Git and Python 3.9-compatible tooling on VM1.
-5. Cloned the repository onto VM1 and verified the environment.
-6. Prepared the project so it can be opened in VS Code through Remote SSH.
-
-## Key commands
-```bash
-ssh devops@192.168.70.129
-cd ~/devops/my-devops-project/python-fastapi-mssql
-source .venv/bin/activate
-python -m pytest -q
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```powershell
+cd C:\Users\mozy\devops
+claude --continue      # reopen the most recent conversation for this folder
+claude --resume        # ...or pick one from the list
+claude                 # ...or start fresh: project memory + this file give the context
 ```
 
-## Next steps
-- Open the project folder in the Remote SSH VS Code window.
-- Start the FastAPI service from VM1.
-- Exercise the deployment endpoints to install MSSQL, back up/restore, and configure Always On.
+A fresh session in `C:\Users\mozy\devops` automatically loads:
+- the project memory in `%USERPROFILE%\.claude\projects\C--Users-mozy-devops\memory\`
+  (lab topology, the state of both labs, working preferences);
+- `CLAUDE.md`.
 
-## Repository and environment details
-- Local repo root: `c:/Users/mozy/devops`
-- VM1 SSH user: `devops`
-- VM1 IP: `192.168.70.129`
-- Current Git commit: `14e5e2b`
+Then point it at this file. Helper scripts for driving the VMs from Windows
+are in `.claude-local\` (local only, git-excluded; see its README).
 
-## Handoff note
-This file is meant to preserve the current progress so the next session can continue from the same point without redoing the environment setup.
+## Lab map
+
+| VM | IP | What runs there |
+|---|---|---|
+| devops_VM1 | 192.168.70.129 | SQL Server 2019 **AG1 primary**, MSSQL controller: `mssql-api.service` → http://192.168.70.129:8000/api/docs |
+| devops_VM2 | 192.168.70.130 | SQL Server 2019 **AG1 secondary** |
+| devops_VM3 | 192.168.70.131 | Oracle 19c **DG primary `orcl_p`**, Oracle controller: `oracle-dg-api.service` → http://192.168.70.131:8001/api/docs |
+| devops_VM4 | 192.168.70.132 | Oracle 19c **DG physical standby `orcl_s`** |
+
+All four: CentOS 8.5, 2 vCPU, 4 GB RAM, user `devops` with sudo. Databases and
+APIs start by themselves after a reboot. Credentials: see `.env` /
+`.env.example` / role defaults (never written in docs; the GitHub mirror is
+public).
+
+## State at handoff
+
+**Oracle Data Guard** (`python-fastapi-oracle-dg/`): healthy and fully
+automated.
+- Build: `POST /deploy/full-dg`, idempotent; it also rebuilds after a
+  teardown.
+- DR: `/dr-prep`, `/switchover?target=`, `/failover?target=` (split-brain
+  guard), `/reinstate?target=`.
+- Reverse path: `/teardown` (level 1), `/rewind`, `/reset-baseline`
+  (level 2).
+- Read-only: `GET /rewind-plan`.
+
+Everything was live-tested, including a forced-failover drill (zero data
+loss) and a rebuild from bare VMs. SQL Developer connections are in
+`python-fastapi-oracle-dg/tools/sqldeveloper/`; DG1/DG2 follow the primary.
+
+**MSSQL AG** (`python-fastapi-mssql/`): AG1 healthy (VM1 primary, VM2
+secondary, AdventureWorks SYNCHRONIZED). 2026-12-05:
+- the API now runs as a service (SELinux `bin_t` fix), single worker
+- 409 guard on every operation
+- VM1 disk cleaned up; VM1/VM2 at 4 GB RAM, VMware snapshot chains
+  consolidated
+- SSMS group `MSSQL_AG_Lab` registered on Windows
+
+Decided by the user: no AG listener and no AWX work for now.
+
+## Open items
+
+| Item | Notes |
+|---|---|
+| Consolidate the VMware snapshot on VM3/VM4 | Proven method: VM off → back up folder → `vmrun snapshot` + `vmrun deleteSnapshot` |
+| Delete `D:\VMware VMs\_backup_20261205\` | ~40 GB backup of VM1/VM2 taken before consolidation; remove once happy |
+| Reset the oracle OS password on VM3/VM4 | The level-2 reset recreated the user: `sudo passwd oracle` |
+| Optional | Oracle standby-only sync-rebuild endpoint; Fast-Start Failover observer; MSSQL readable secondary; Agent XPs on VM2 |
+
+## Where the detail is
+
+| Topic | Doc |
+|---|---|
+| Oracle build: journal #1–50, snapshot, lessons, tracker, log reference, SQL Developer | `docs/guides/oracle-fastapi-build-from-scratch.md` |
+| Oracle switchover/failover/reinstate + drill results | `docs/guides/oracle-dataguard-failover-implementation.md` |
+| Oracle teardown / rewind / reset-baseline | `docs/guides/oracle-rewind-and-teardown-implementation.md` |
+| MSSQL changes, operations, SSMS | `python-fastapi-mssql/CHANGELOG.md`, `python-fastapi-mssql/RUNBOOK.md` |
+| Repo conventions | `CLAUDE.md` |
+
+Git: work on `main`, push to both remotes (`gitlab` = source of truth,
+`github` = public mirror).
