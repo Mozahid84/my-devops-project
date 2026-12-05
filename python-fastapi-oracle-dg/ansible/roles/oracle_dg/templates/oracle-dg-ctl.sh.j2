@@ -86,8 +86,13 @@ do_stop() {
 case "$1" in
   start)  do_start ;;
   stop)   do_stop ;;
+  # status must exit 0 even with no instance (e.g. vm4 before the standby
+  # exists): the old `[ -n ... ] && echo` as the last command returned 1 and
+  # failed site.yml on vm4 during the first rewind (2026-12-05).
   status) echo "listener: $(lsnrctl status "$LISTENER" >/dev/null 2>&1 && echo up || echo down)"
-          echo "instance: $(instance_status || true)"
-          [ -n "$(instance_status)" ] && echo "role: $(db_role)" ;;
+          st=$(instance_status)
+          echo "instance: ${st:-none}"
+          if [ -n "$st" ]; then echo "role: $(db_role)"; fi
+          exit 0 ;;
   *)      echo "usage: $0 {start|stop|status}"; exit 2 ;;
 esac

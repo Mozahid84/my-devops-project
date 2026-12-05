@@ -91,5 +91,5 @@
 
 - name: Display auto-start status
   debug:
-    msg: "{{ inventory_hostname }}: {{ ctl_status.stdout_lines }} | oracle-dg enabled{{ ' | oracle-dg-api enabled' if inventory_hostname == api_host else '' }}"
+    msg: "{{ inventory_hostname }}: {{ ctl_status.stdout_lines }} | oracle-dg enabled{{ ' | oracle-dg-api enabled' if (inventory_hostname == api_host and (manage_api_service | bool)) else '' }}"
   tags: [autostart]
