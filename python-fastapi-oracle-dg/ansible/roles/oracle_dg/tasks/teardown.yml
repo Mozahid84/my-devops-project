@@ -131,6 +131,18 @@
   run_once: true
   tags: [teardown]
 
+# Stopping oracle-dg.service also stops the listener (oracle-dg-ctl stop does
+# both). Level 1 keeps the listener running, like the MSSQL teardown keeps
+# mssql-server up (first live run showed listener=0).
+- name: Start the listener again (level 1 keeps it running)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/lsnrctl status {{ listener_name }} >/dev/null 2>&1 || {{ oracle_home }}/bin/lsnrctl start {{ listener_name }} >/dev/null
+  environment: *oracle_env
+  changed_when: false
+  tags: [teardown]
+
 - name: Confirm nothing is left
   shell: |
     echo "instances=$(pgrep -c -f '[o]ra_pmon_' || true)"
