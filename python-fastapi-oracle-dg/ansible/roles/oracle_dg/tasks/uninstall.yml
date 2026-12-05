@@ -65,10 +65,32 @@
   when: td_units is changed
   tags: [uninstall]
 
-- name: Remove the Oracle EE RPM (supported uninstall for an RPM install)
-  dnf:
-    name: "{{ oracle_rpm_package }}"
-    state: absent
+# NOT `dnf remove`: the EE RPM's %preun scriptlet (seen live 2026-12-05)
+#   1. runs `chmod -R 777 /tmp` -- strips /tmp's sticky bit on the whole host;
+#   2. runs `deinstall -silent -checkonly` as oracle, which failed here
+#      ("bash: -p: command not found", missing netca log, "[SEVERE] ...
+#      discovering the configuration") -> scriptlet exit 1 -> removal aborted.
+# --noscripts skips both. Safe because the next tasks delete /u01/oracle
+# (= /opt/oracle) completely anyway, which is all the scriptlet's deinstall
+# would have cleaned up.
+- name: Remove the Oracle EE RPM without its scriptlets
+  shell: |
+    if rpm -q {{ oracle_rpm_package }} >/dev/null 2>&1; then
+      rpm -e --noscripts {{ oracle_rpm_package }} && echo REMOVED
+    fi
+  register: td_rpm
+  changed_when: "'REMOVED' in td_rpm.stdout"
+  tags: [uninstall]
+
+- name: Undo the EE RPM scriptlet's side effects if it ever ran (/tmp sticky bit, deinstall dirs)
+  shell: |
+    for d in /tmp /tmp/.X11-unix /tmp/.ICE-unix /tmp/.font-unix /tmp/.XIM-unix /tmp/.Test-unix; do
+      if [ -d "$d" ] && [ "$(stat -c %a "$d")" != "1777" ]; then chmod 1777 "$d" && echo "FIXED $d"; fi
+    done
+    for d in /tmp/deinstall_rsp_*; do [ -d "$d" ] && rm -rf "$d" && echo "REMOVED $d"; done
+    true
+  register: td_tmpfix
+  changed_when: "'FIXED' in td_tmpfix.stdout or 'REMOVED' in td_tmpfix.stdout"
   tags: [uninstall]
 
 - name: Remove oracle-database-preinstall-19c (takes its sysctl/limits files with it)
