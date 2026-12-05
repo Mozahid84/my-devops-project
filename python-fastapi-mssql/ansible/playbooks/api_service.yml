@@ -22,6 +22,32 @@
     api_project_dir: /home/devops/devops/my-devops-project/python-fastapi-mssql
 
   tasks:
+    # SELinux is ENFORCING on VM1/VM2 (VM3/VM4 were made permissive by the
+    # Oracle prep). systemd (init_t) may not execute files labelled
+    # user_home_t, so the unit failed with status=203/EXEC and
+    # "avc: denied { execute } ... tcontext=...user_home_t" (2026-12-05).
+    # Label the venv's bin/ as bin_t (persistent rule + restorecon) instead
+    # of loosening SELinux.
+    - name: Ensure semanage is available
+      dnf:
+        name: policycoreutils-python-utils
+        state: present
+
+    - name: Check for the SELinux file-context rule for the venv bin/
+      shell: semanage fcontext -l | grep -qF '{{ api_project_dir }}/\.venv/bin(/.*)?'
+      register: venv_fcontext
+      changed_when: false
+      failed_when: false
+
+    - name: Add the rule (venv bin/ -> bin_t)
+      command: semanage fcontext -a -t bin_t '{{ api_project_dir }}/\.venv/bin(/.*)?'
+      when: venv_fcontext.rc != 0
+
+    - name: Apply the labels
+      command: restorecon -R {{ api_project_dir }}/.venv/bin
+      register: venv_restorecon
+      changed_when: venv_restorecon.stdout | length > 0
+
     - name: Install the unit
       copy:
         dest: /etc/systemd/system/mssql-api.service

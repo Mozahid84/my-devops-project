@@ -48,6 +48,10 @@ def test_ansible_runner_uses_python_scripts_path(monkeypatch):
     monkeypatch.setattr("app.ansible_runner.shutil.which", lambda name: None)
     monkeypatch.setattr(os, "environ", {"PATH": ""})
     monkeypatch.setattr("app.ansible_runner.sys.prefix", "C:/temp/env")
+    # Also isolate the "next to the running python" lookup: on a Linux venv
+    # (VM1) a real ansible-playbook sits beside sys.executable, so without
+    # this the runner (correctly) finds it and the test failed there.
+    monkeypatch.setattr("app.ansible_runner.sys.executable", "C:/temp/env/python")
 
     command = runner._resolve_command()
 
