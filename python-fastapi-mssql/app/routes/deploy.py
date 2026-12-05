@@ -2,7 +2,7 @@
 from fastapi import APIRouter, HTTPException, status, BackgroundTasks
 import logging
 from app.config import settings
-from app.deployer import AnsibleMssqlDeployer
+from app.deployer import AnsibleMssqlDeployer, TaskConflictError
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -50,6 +50,8 @@ async def deploy_install(background_tasks: BackgroundTasks):
             "instructions": "Check /api/v1/deploy/status or /api/v1/deploy/history for progress"
         }
     
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating deployment: {str(e)}")
         raise HTTPException(
@@ -86,6 +88,8 @@ async def deploy_backup(background_tasks: BackgroundTasks):
             "estimated_duration_minutes": 15
         }
     
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating backup: {str(e)}")
         raise HTTPException(
@@ -115,6 +119,8 @@ async def deploy_install_tools(background_tasks: BackgroundTasks):
             "estimated_duration_minutes": 10
         }
     
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating tools installation: {str(e)}")
         raise HTTPException(
@@ -148,6 +154,8 @@ async def deploy_build(background_tasks: BackgroundTasks):
             "notes": "Runs the mssql_build role's full install flow; safe to re-run (idempotent)."
         }
 
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating MSSQL build: {str(e)}")
         raise HTTPException(
@@ -181,6 +189,8 @@ async def deploy_restore_db(background_tasks: BackgroundTasks):
             "estimated_duration_minutes": 10
         }
     
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating database restore: {str(e)}")
         raise HTTPException(
@@ -219,6 +229,8 @@ async def deploy_alwayson(background_tasks: BackgroundTasks):
                 "Verify AG health"
             ]
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating Always-On deployment: {str(e)}")
         raise HTTPException(
@@ -257,6 +269,8 @@ async def deploy_full_ag(background_tasks: BackgroundTasks):
             ],
             "estimated_duration_minutes": 90,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating full AG workflow: {str(e)}")
         raise HTTPException(
@@ -274,6 +288,8 @@ async def get_deployment_history():
             "total_executions": len(history),
             "executions": history
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error retrieving history: {str(e)}")
         raise HTTPException(
@@ -294,6 +310,8 @@ async def get_target_hosts():
             "ansible_inventory": settings.ANSIBLE_INVENTORY,
             "ansible_playbooks": settings.ANSIBLE_PLAYBOOK_DIR,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error retrieving hosts: {str(e)}")
         raise HTTPException(
@@ -308,6 +326,8 @@ async def ping_hosts():
     try:
         result = deployer.ping_hosts()
         return result
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error pinging hosts: {str(e)}")
         raise HTTPException(
@@ -341,6 +361,8 @@ async def deploy_teardown(background_tasks: BackgroundTasks):
             "playbook": "teardown.yml",
             "estimated_duration_minutes": 5,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating teardown: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate teardown: {str(e)}")
@@ -372,6 +394,8 @@ async def deploy_rewind(background_tasks: BackgroundTasks):
             "playbooks": ["teardown.yml", "site.yml"],
             "estimated_duration_minutes": 15,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating rewind: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate rewind: {str(e)}")
@@ -403,6 +427,8 @@ async def deploy_reset_baseline(background_tasks: BackgroundTasks):
             "playbooks": ["teardown.yml", "uninstall.yml"],
             "estimated_duration_minutes": 8,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating reset-baseline: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate reset-baseline: {str(e)}")
@@ -413,6 +439,8 @@ async def get_rewind_plan():
     """Return the step-by-step plan for teardown/rewind/reset-baseline without executing anything."""
     try:
         return deployer.get_rewind_plan()
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error retrieving rewind plan: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to retrieve rewind plan: {str(e)}")
@@ -432,6 +460,8 @@ async def deploy_ag_status(background_tasks: BackgroundTasks):
             "playbook": "ag_status.yml",
             "estimated_duration_minutes": 1,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error checking AG status: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to check AG status: {str(e)}")
@@ -471,6 +501,8 @@ async def deploy_failover(background_tasks: BackgroundTasks, target: str, mode: 
             "mode": mode,
             "estimated_duration_minutes": 3,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating failover: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate failover: {str(e)}")        
@@ -506,6 +538,8 @@ async def deploy_sync_rebuild(background_tasks: BackgroundTasks, target: str):
             "target": target,
             "estimated_duration_minutes": 15,
         }
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         logger.error(f"Error initiating sync rebuild: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate sync rebuild: {str(e)}")

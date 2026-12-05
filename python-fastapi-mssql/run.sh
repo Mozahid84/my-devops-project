@@ -11,5 +11,9 @@ if [ "$ENV" = "development" ]; then
     uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 else
     echo "Running in PRODUCTION mode"
-    uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+    # ONE worker: task history + the 409 guard are in process memory, so
+    # multiple workers would each keep their own (inconsistent /status,
+    # concurrent playbooks). For a boot-persistent service use
+    # ansible/playbooks/api_service.yml (mssql-api.service) instead.
+    uvicorn app.main:app --host 0.0.0.0 --port 8000
 fi

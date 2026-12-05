@@ -145,3 +145,26 @@ def test_runner_finds_ansible_next_to_python_without_venv_on_path(monkeypatch, t
 def test_latest_logs_can_read_ansible_log(client):
     assert client.get("/api/v1/logs/latest", params={"source": "nope"}).status_code == 400
     assert client.get("/api/v1/logs/latest", params={"source": "ansible", "lines": 5}).status_code == 200
+
+
+def test_any_mutating_task_is_refused_while_another_runs():
+    """Ported from the Oracle service: guard covers install/backup/build too, not just AG operations."""
+    from app.deployer import AnsibleMssqlDeployer, TaskConflictError
+
+    d = AnsibleMssqlDeployer()
+    first = d.start_task("install")
+    for op in ("install", "backup-restore", "build", "alwayson"):
+        with pytest.raises(TaskConflictError):
+            d.start_task(op)
+    d.start_task("ag-status")                 # read-only still allowed
+    d._update(first, status="success")
+    d.start_task("backup-restore")             # free again
+
+
+def test_install_endpoint_returns_409_while_busy(client, monkeypatch):
+    from app.routes import deploy as deploy_routes
+
+    monkeypatch.setattr(deploy_routes.deployer, "_history", [])
+    deploy_routes.deployer.start_task("build")  # stays queued
+    response = client.post("/api/v1/deploy/install")
+    assert response.status_code == 409 and "still" in response.json()["detail"]

@@ -1,0 +1,75 @@
+---
+# Run the FastAPI controller as a systemd service on VM1 so it survives
+# reboots (ported from python-fastapi-oracle-dg, 2026-12-05). Before this,
+# uvicorn was started by hand and was simply gone after VM1 rebooted.
+#
+# Run from the CLI on VM1 -- NOT through the API (it restarts the API process):
+#   cd ~/devops/my-devops-project/python-fastapi-mssql
+#   .venv/bin/ansible-playbook -i ansible/inventory/hosts.ini ansible/playbooks/api_service.yml
+#
+# ONE worker on purpose: task history and the 409 concurrency guard live in
+# process memory, so `--workers 4` (old run.sh "production" mode) gave four
+# separate histories and guards -- /status could contradict itself and two
+# workers could start conflicting playbooks.
+- name: FastAPI controller as a systemd service (mssql-api.service)
+  hosts: vm1
+  become: yes
+  gather_facts: no
+
+  vars:
+    api_user: devops
+    api_port: 8000
+    api_project_dir: /home/devops/devops/my-devops-project/python-fastapi-mssql
+
+  tasks:
+    - name: Install the unit
+      copy:
+        dest: /etc/systemd/system/mssql-api.service
+        mode: '0644'
+        content: |
+          # Managed by Ansible (python-fastapi-mssql/ansible/playbooks/api_service.yml)
+          [Unit]
+          Description=MSSQL AG FastAPI controller (uvicorn :{{ api_port }})
+          After=network-online.target mssql-server.service
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          User={{ api_user }}
+          WorkingDirectory={{ api_project_dir }}
+          ExecStart={{ api_project_dir }}/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port {{ api_port }}
+          Restart=on-failure
+          RestartSec=5
+          # ansible-playbook runs are children of this process
+          TimeoutStopSec=120
+          KillMode=mixed
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Stop a hand-started uvicorn (it would hold the port)
+      shell: |
+        if ! systemctl is-active -q mssql-api.service; then
+          pkill -f "[u]vicorn app.main:app" && echo STOPPED || true
+        fi
+      register: manual_uvicorn
+      changed_when: "'STOPPED' in manual_uvicorn.stdout"
+
+    - name: Enable and start mssql-api.service
+      systemd:
+        name: mssql-api.service
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Wait for the API to answer
+      uri:
+        url: "http://127.0.0.1:{{ api_port }}/api/v1/health/check"
+      register: api_health
+      retries: 12
+      delay: 5
+      until: api_health.status == 200
+
+    - name: Show
+      debug:
+        msg: "mssql-api.service enabled + active; health {{ api_health.status }}"

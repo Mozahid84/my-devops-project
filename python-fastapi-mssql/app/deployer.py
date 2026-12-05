@@ -23,10 +23,20 @@ class SequenceStepError(RuntimeError):
         self.results = results
 
 
+class TaskConflictError(RuntimeError):
+    """Raised by start_task when another host-mutating task is already queued/running."""
+
+
 class AnsibleMssqlDeployer:
     """Deploy MSSQL using Ansible playbooks."""
 
     AG_MUTATING_OPERATIONS = ("failover", "sync-rebuild", "alwayson", "full-ag", "teardown", "rewind", "reset-baseline")
+    # Everything except these changes vm1/vm2. Ported from python-fastapi-oracle-dg
+    # (2026-12-05): the AG-only guard above left /install, /backup-restore,
+    # /build, /restore-adventureworks and /install-tools able to run twice at
+    # once (a Swagger double-click sends two requests ~1 s apart), and its
+    # check-then-start in the route wasn't atomic.
+    READ_ONLY_OPERATIONS = ("ag-status",)
 
     def __init__(self) -> None:
         self.ansible = AnsibleRunner()
@@ -34,8 +44,18 @@ class AnsibleMssqlDeployer:
         self._lock = threading.Lock()
 
     def start_task(self, operation: str) -> str:
+        """Register a task; refuse (TaskConflictError) if it would overlap another mutating task.
+        Check and insert happen under one lock acquisition, so near-simultaneous requests can't both pass."""
         task_id = str(uuid.uuid4())
-        self._record(
+        with self._lock:
+            if not operation.startswith(self.READ_ONLY_OPERATIONS):
+                for task in self._history:
+                    if task["status"] in ("queued", "running") and not task["operation"].startswith(self.READ_ONLY_OPERATIONS):
+                        raise TaskConflictError(
+                            f"'{task['operation']}' (task {task['task_id']}) is still {task['status']} -- "
+                            f"wait for it to finish (GET /api/v1/deploy/status) before starting '{operation}'."
+                        )
+            self._history.insert(0,
             {
                 "task_id": task_id,
                 "operation": operation,
@@ -45,7 +65,7 @@ class AnsibleMssqlDeployer:
                 "results": None,
                 "error": None,
             }
-        )
+            )
         return task_id
 
     def get_history(self) -> List[Dict]:
