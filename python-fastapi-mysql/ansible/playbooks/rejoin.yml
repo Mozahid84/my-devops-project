@@ -1,0 +1,12 @@
+---
+# Both hosts; -e rejoin_target=vm5|vm6 (the API passes it).
+- name: "Fence rejoin_target and bring it back as a replica of the current source"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run rejoin tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: rejoin.yml

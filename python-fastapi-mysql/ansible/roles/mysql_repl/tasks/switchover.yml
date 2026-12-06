@@ -1,0 +1,114 @@
+---
+# PLANNED switchover, zero data loss. Runs on BOTH hosts (MySQL has no broker
+# to coordinate the swap); switchover_target (extra-var) = the host that
+# should END UP as the source. Direction-agnostic: failback is the same call
+# with the other target.
+#
+#   1. live topology (topology.yml)   -> nothing to do if target is already the source
+#   2. preconditions                  -> target replicates from the current source, both threads running
+#   3. lock the old source            -> SET PERSIST super_read_only=ON (no new writes possible)
+#   4. exact catch-up                 -> WAIT_FOR_EXECUTED_GTID_SET(<old source's gtid_executed>) on the target
+#                                       (stronger than the plan's Seconds_Behind_Source=0)
+#   5. promote the target             -> STOP REPLICA; RESET REPLICA ALL; read_only OFF
+#   6. old source -> replica          -> replication.yml with the direction swapped (TLS, auto-position, read-only)
+#   7. verify                         -> validate.yml (marker row new source -> new replica)
+# If anything fails after step 3 while the target is NOT yet promoted, the
+# old source is unlocked again (rescue), so the lab never ends up with no
+# writable server.
+
+- name: Require switchover_target
+  assert:
+    that:
+      - switchover_target is defined
+      - "switchover_target in groups['mysql_servers']"
+    fail_msg: "Pass -e switchover_target=vm5|vm6 (the host that should become the source)."
+  run_once: true
+  tags: [switchover]
+
+- name: Detect the live topology
+  include_tasks: topology.yml
+  tags: [switchover]
+
+- name: Set old/new source for this switchover
+  set_fact:
+    so_old: "{{ repl_source_host }}"
+    so_new: "{{ switchover_target }}"
+  tags: [switchover]
+
+- name: Nothing to do if the target is already the source
+  debug:
+    msg: "{{ so_new }} is already the source -- no switchover needed."
+  when: so_old == so_new
+  run_once: true
+  tags: [switchover]
+
+- name: Stop here when already switched
+  meta: end_play
+  when: so_old == so_new
+
+- name: Preconditions -- target replicates from the current source with both threads running
+  shell: mysql -e "SHOW REPLICA STATUS\G"
+  register: so_pre
+  changed_when: false
+  failed_when: >-
+    ('Source_Host: ' ~ hostvars[so_old].ansible_host) not in so_pre.stdout
+    or 'Replica_IO_Running: Yes' not in so_pre.stdout
+    or 'Replica_SQL_Running: Yes' not in so_pre.stdout
+  when: inventory_hostname == so_new
+  tags: [switchover]
+
+- name: Switchover steps
+  block:
+    - name: Lock the old source (no new writes)
+      shell: mysql -e "SET PERSIST super_read_only = ON;"
+      when: inventory_hostname == so_old
+      changed_when: true
+
+    - name: Read the old source's final GTID set
+      shell: mysql -N -e "SELECT REPLACE(@@gtid_executed, '\n', '')"
+      register: so_final_gtid
+      changed_when: false
+      when: inventory_hostname == so_old
+
+    - name: Wait until the target has applied every transaction of the old source
+      shell: mysql -N -e "SELECT WAIT_FOR_EXECUTED_GTID_SET('{{ hostvars[so_old].so_final_gtid.stdout | trim }}', 120)"
+      register: so_wait
+      changed_when: false
+      failed_when: so_wait.stdout | trim != '0'      # 0 = all applied, 1 = timeout
+      when: inventory_hostname == so_new
+
+    - name: Promote the target (detach + writable)
+      shell: |
+        mysql -e "STOP REPLICA; RESET REPLICA ALL; SET PERSIST super_read_only = OFF; SET PERSIST read_only = OFF;"
+      when: inventory_hostname == so_new
+      changed_when: true
+  rescue:
+    - name: Promotion failed -- unlock the old source again
+      shell: mysql -e "SET PERSIST super_read_only = OFF; SET PERSIST read_only = OFF;"
+      when: inventory_hostname == so_old
+      changed_when: true
+
+    - name: Fail with the reason
+      fail:
+        msg: "Switchover aborted before promotion; {{ so_old }} unlocked and still the source. {{ ansible_failed_result.msg | default('') }} {{ ansible_failed_result.stdout | default('') }}"
+  tags: [switchover]
+
+- name: Re-point the old source as a replica of the new one
+  include_tasks: replication.yml
+  vars:
+    repl_source_host: "{{ so_new }}"
+    repl_replica_host: "{{ so_old }}"
+  tags: [switchover]
+
+- name: Verify end to end
+  include_tasks: validate.yml
+  vars:
+    repl_source_host: "{{ so_new }}"
+    repl_replica_host: "{{ so_old }}"
+  tags: [switchover]
+
+- name: Display result
+  debug:
+    msg: "Switchover complete: {{ so_new }} is the source, {{ so_old }} replicates from it."
+  run_once: true
+  tags: [switchover]

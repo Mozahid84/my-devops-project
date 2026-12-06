@@ -1,0 +1,12 @@
+---
+# Both hosts; -e failover_target=vm5|vm6 (the API passes it).
+- name: "Forced failover: promote failover_target (old source must be down)"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run failover tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: failover.yml

@@ -111,3 +111,43 @@ def test_every_ansible_yaml_file_parses():
     assert files
     for f in files:
         yaml.safe_load(open(f, encoding="utf-8"))
+
+
+@pytest.mark.parametrize("path", ["/api/v1/deploy/switchover", "/api/v1/deploy/failover", "/api/v1/deploy/rejoin"])
+def test_dr_rejects_bad_target(client, path):
+    assert client.post(path, params={"target": "vm1"}).status_code == 400
+
+
+@pytest.mark.parametrize("path,playbook,var", [
+    ("/api/v1/deploy/switchover", "switchover.yml", "switchover_target"),
+    ("/api/v1/deploy/failover", "failover.yml", "failover_target"),
+    ("/api/v1/deploy/rejoin", "rejoin.yml", "rejoin_target"),
+])
+def test_dr_passes_target_as_extra_var(client, monkeypatch, path, playbook, var):
+    """MySQL DR acts on BOTH hosts (no broker), so target goes in as an extra-var, not --limit."""
+    from app.routes import deploy as r
+
+    calls = []
+    monkeypatch.setattr(r.deployer, "_history", [])
+    monkeypatch.setattr(r.deployer.ansible, "run_playbook", lambda name, **kw: calls.append((name, kw)) or {"success": True, "playbook": name})
+    assert client.post(path, params={"target": "vm6"}).status_code == 200
+    name, kw = calls[0]
+    assert name == playbook and kw["extra_vars"][var] == "vm6" and kw.get("limit") is None
+
+
+def test_dr_respects_409_but_status_is_read_only(client, monkeypatch):
+    from app.routes import deploy as r
+
+    monkeypatch.setattr(r.deployer, "_history", [])
+    r.deployer.start_task("switchover-vm6")
+    assert client.post("/api/v1/deploy/failover", params={"target": "vm6"}).status_code == 409
+    monkeypatch.setattr(r.deployer.ansible, "run_playbook", lambda name, **kw: {"success": True, "playbook": name})
+    assert client.post("/api/v1/deploy/repl-status").status_code == 200
+
+
+def test_build_playbooks_detect_live_topology():
+    """After a switchover vm6 is the source; build playbooks must not fall back to the vm5 default."""
+    from pathlib import Path
+
+    for p in ("site.yml", "backup.yml", "replication.yml", "validate.yml"):
+        assert "tasks_from: topology.yml" in Path(f"ansible/playbooks/{p}").read_text(), p

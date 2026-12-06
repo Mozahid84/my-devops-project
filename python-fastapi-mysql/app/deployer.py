@@ -37,7 +37,7 @@ class AnsibleMysqlDeployer:
 
     # Everything except validate changes vm5/vm6. A Swagger double-click sends
     # two requests ~1 s apart -- never run two mutating playbooks at once.
-    READ_ONLY_OPERATIONS = ("validate",)
+    READ_ONLY_OPERATIONS = ("validate", "repl-status")
 
     # The full build. Every step is idempotent (packages present, config
     # unchanged, seed skipped while the replica already replicates from the
@@ -139,6 +139,26 @@ class AnsibleMysqlDeployer:
 
     def _run_full_repl_sequence(self) -> Dict[str, object]:
         return self._run_steps(self.FULL_REPL_STEPS, {})
+
+    # ---------------- DR (mysql-replication-failover-implementation.md) ----------------
+    # target = the host that should END UP as the source (switchover/failover)
+    # or be brought back as a replica (rejoin). Direction-agnostic; the
+    # playbooks read the live topology, never assume vm5 is the source.
+
+    def deploy_repl_status(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("repl_status.yml", extra_vars=self._build_extra_vars()))
+
+    def deploy_switchover(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook(
+            "switchover.yml", extra_vars={**self._build_extra_vars(), "switchover_target": target}))
+
+    def deploy_failover(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook(
+            "failover.yml", extra_vars={**self._build_extra_vars(), "failover_target": target}))
+
+    def deploy_rejoin(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook(
+            "rejoin.yml", extra_vars={**self._build_extra_vars(), "rejoin_target": target}))
 
     # ---------------- info ----------------
 

@@ -5,6 +5,10 @@
   gather_facts: no
 
   tasks:
+    - name: Run topology tasks (live direction, not the defaults)
+      include_role:
+        name: mysql_repl
+        tasks_from: topology.yml
     - name: Run backup tasks
       include_role:
         name: mysql_repl

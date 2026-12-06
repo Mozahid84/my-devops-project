@@ -1,0 +1,61 @@
+---
+# Detect the LIVE replication direction and set repl_source_host /
+# repl_replica_host from it, instead of trusting the role defaults (vm5 ->
+# vm6). After a switchover/failover vm6 is the source; without this, a later
+# full-repl/backup/replication/site run would quietly re-point everything
+# back to vm5 and break the topology.
+#
+# Source = the one server that is writable (read_only=0) and is not itself a
+# replica. Rules:
+#   - MySQL not installed/answering on either host -> keep the defaults (fresh build)
+#   - exactly one writable non-replica           -> that's the source
+#   - two writable servers                         -> FAIL (split-brain: fence one first)
+#   - none writable                                -> keep the defaults, warn
+# Precedence: set_fact here overrides the role defaults; an explicit
+# -e repl_source_host=... (extra-vars) still overrides set_fact.
+
+- name: Probe this host's replication role
+  shell: |
+    if ! mysql -N -e "SELECT 1" >/dev/null 2>&1; then echo "STATE=down"; exit 0; fi
+    ro=$(mysql -N -e "SELECT @@read_only + @@super_read_only")
+    src=$(mysql -e "SHOW REPLICA STATUS\G" | awk -F': ' '/ Source_Host:/{print $2}')
+    echo "STATE=up RO=${ro} SOURCE=${src:-none}"
+  register: topo_probe
+  changed_when: false
+  tags: [always, topology]
+
+- name: Collect writable non-replica hosts
+  set_fact:
+    topo_sources: >-
+      {{ ansible_play_hosts_all | map('extract', hostvars)
+         | selectattr('topo_probe.stdout', 'search', 'STATE=up RO=0 SOURCE=none')
+         | map(attribute='inventory_hostname') | list }}
+    topo_up: >-
+      {{ ansible_play_hosts_all | map('extract', hostvars)
+         | selectattr('topo_probe.stdout', 'search', 'STATE=up') | list | length }}
+  tags: [always, topology]
+
+- name: Refuse on split-brain (two writable servers)
+  fail:
+    msg: >-
+      Split-brain: {{ topo_sources | join(' and ') }} are BOTH writable and not replicating.
+      Fence the stale one first (POST /deploy/rejoin?target=<stale host> makes it read-only and
+      re-points it), then retry.
+  when: topo_sources | length > 1
+  tags: [always, topology]
+
+- name: Use the live direction when exactly one source is found
+  set_fact:
+    repl_source_host: "{{ topo_sources[0] }}"
+    repl_replica_host: "{{ (groups['mysql_servers'] | difference([topo_sources[0]])) | first }}"
+  when: topo_sources | length == 1
+  tags: [always, topology]
+
+- name: Show the direction in use
+  debug:
+    msg: >-
+      topology: source={{ repl_source_host }} replica={{ repl_replica_host }}
+      ({{ 'detected live' if (topo_sources | length == 1) else ('defaults -- MySQL not up on any host yet' if (topo_up | int) == 0 else 'defaults -- no writable non-replica found') }})
+      | {{ ansible_play_hosts_all | map('extract', hostvars) | map(attribute='topo_probe.stdout') | list }}
+  run_once: true
+  tags: [always, topology]

@@ -13,6 +13,10 @@
       include_role:
         name: mysql_repl
         tasks_from: configure.yml
+    - name: Run topology tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: topology.yml
     - name: Run replication_user tasks
       include_role:
         name: mysql_repl

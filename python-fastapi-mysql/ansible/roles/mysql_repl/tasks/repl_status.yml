@@ -1,0 +1,22 @@
+---
+# Read-only replication snapshot -- changes nothing (unlike validate.yml,
+# which writes a marker row). Safe any time, including mid-incident.
+
+- name: Detect the live topology
+  include_tasks: topology.yml
+  tags: [repl_status]
+
+- name: Collect role, read-only flags, GTID set and replica status
+  shell: |
+    if ! mysql -N -e "SELECT 1" >/dev/null 2>&1; then echo "mysqld: DOWN"; exit 0; fi
+    mysql -N -e "SELECT CONCAT('server_id=', @@server_id, ' read_only=', @@read_only, ' super_read_only=', @@super_read_only, ' version=', VERSION())"
+    mysql -N -e "SELECT CONCAT('gtid_executed=', REPLACE(@@gtid_executed, '\n', ''))"
+    mysql -e "SHOW REPLICA STATUS\G" | grep -E "^ *(Source_Host|Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Last_IO_Error|Last_SQL_Error|Retrieved_Gtid_Set):" || echo "  (not a replica)"
+  register: rs
+  changed_when: false
+  tags: [repl_status]
+
+- name: Display
+  debug:
+    msg: "{{ inventory_hostname }} ({{ 'SOURCE' if inventory_hostname == repl_source_host else 'REPLICA' }}): {{ rs.stdout_lines | map('trim') | list }}"
+  tags: [repl_status]

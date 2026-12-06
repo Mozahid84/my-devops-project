@@ -1,0 +1,83 @@
+---
+# Bring an old source back as a replica of the current source (after a
+# forced failover, or any time a host came back writable). Runs on both
+# hosts; rejoin_target (extra-var) = the host to fence and re-point.
+#
+#   1. fence it at once: SET PERSIST super_read_only=ON (stops split-brain writes)
+#   2. errant-transaction check: GTID_SUBTRACT(target's gtid_executed,
+#      current source's gtid_executed) must be empty -- otherwise the target
+#      has commits the source never got and can't simply follow it
+#   3. empty -> replication.yml (TLS, auto-position) + validate.yml
+#      not empty -> stop, report the errant GTIDs, recommend a reseed:
+#      POST /deploy/backup?force_reseed=true (topology now sees one source)
+
+- name: Require rejoin_target
+  assert:
+    that:
+      - rejoin_target is defined
+      - "rejoin_target in groups['mysql_servers']"
+    fail_msg: "Pass -e rejoin_target=vm5|vm6 (the host to bring back as a replica)."
+  run_once: true
+  tags: [rejoin]
+
+- name: Name the current source
+  set_fact:
+    rj_source: "{{ (groups['mysql_servers'] | difference([rejoin_target])) | first }}"
+  tags: [rejoin]
+
+- name: Fence the target immediately (read-only)
+  shell: |
+    if [ "$(mysql -N -e 'SELECT @@super_read_only')" != "1" ]; then
+      mysql -e "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;" && echo FENCED
+    fi
+  register: rj_fence
+  changed_when: "'FENCED' in rj_fence.stdout"
+  when: inventory_hostname == rejoin_target
+  tags: [rejoin]
+
+- name: The current source must be writable and not a replica
+  shell: |
+    mysql -N -e "SELECT CONCAT('RO=', @@read_only + @@super_read_only)"
+    mysql -e "SHOW REPLICA STATUS\G" | grep -c "Source_Host" || true
+  register: rj_src_state
+  changed_when: false
+  failed_when: "'RO=0' not in rj_src_state.stdout or rj_src_state.stdout_lines[-1] | trim != '0'"
+  when: inventory_hostname == rj_source
+  tags: [rejoin]
+
+- name: Read both GTID sets
+  shell: mysql -N -e "SELECT REPLACE(@@gtid_executed, '\n', '')"
+  register: rj_gtid
+  changed_when: false
+  tags: [rejoin]
+
+- name: Errant transactions on the target (in target, not in source)
+  shell: mysql -N -e "SELECT GTID_SUBTRACT('{{ hostvars[rejoin_target].rj_gtid.stdout | trim }}', '{{ hostvars[rj_source].rj_gtid.stdout | trim }}')"
+  register: rj_errant
+  changed_when: false
+  when: inventory_hostname == rj_source
+  tags: [rejoin]
+
+- name: Refuse to rejoin a diverged server
+  fail:
+    msg: >-
+      {{ rejoin_target }} has errant transactions the source never received:
+      {{ hostvars[rj_source].rj_errant.stdout | trim }}. It is fenced (read-only) now.
+      Rebuild it from the source instead: POST /deploy/backup?force_reseed=true
+  when: (hostvars[rj_source].rj_errant.stdout | trim) != ''
+  run_once: true
+  tags: [rejoin]
+
+- name: Re-point the target as a replica of the current source
+  include_tasks: replication.yml
+  vars:
+    repl_source_host: "{{ rj_source }}"
+    repl_replica_host: "{{ rejoin_target }}"
+  tags: [rejoin]
+
+- name: Verify end to end
+  include_tasks: validate.yml
+  vars:
+    repl_source_host: "{{ rj_source }}"
+    repl_replica_host: "{{ rejoin_target }}"
+  tags: [rejoin]

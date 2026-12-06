@@ -1,0 +1,12 @@
+---
+# Both hosts; -e switchover_target=vm5|vm6 (the API passes it).
+- name: "Planned switchover: switchover_target becomes the source (zero data loss)"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run switchover tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: switchover.yml

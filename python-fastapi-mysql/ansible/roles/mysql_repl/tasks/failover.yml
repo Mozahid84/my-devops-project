@@ -1,0 +1,93 @@
+---
+# FORCED failover: the current source is DOWN. Only failover_target (the
+# surviving replica) is changed. Plain async replication: transactions the
+# old source committed but never shipped are lost -- the replica keeps
+# everything it RETRIEVED (applied first, below).
+#
+# Split-brain guard (as in the Oracle lab): refuse if the old source still
+# answers as a writable server. Use /switchover for a planned move. After a
+# failover the old source must NOT simply be started again: it comes back
+# writable (read_only=0 is persisted) -- use /rejoin to fence and re-point it.
+
+- name: Require failover_target
+  assert:
+    that:
+      - failover_target is defined
+      - "failover_target in groups['mysql_servers']"
+    fail_msg: "Pass -e failover_target=vm5|vm6 (the surviving replica to promote)."
+  run_once: true
+  tags: [failover]
+
+- name: Name the old source
+  set_fact:
+    fo_old: "{{ (groups['mysql_servers'] | difference([failover_target])) | first }}"
+  tags: [failover]
+
+- name: Target state
+  shell: |
+    mysql -N -e "SELECT CONCAT('RO=', @@read_only + @@super_read_only)"
+    mysql -e "SHOW REPLICA STATUS\G" | grep -E " (Source_Host|Retrieved_Gtid_Set|Replica_IO_Running|Replica_SQL_Running):" || echo "  NOT_A_REPLICA"
+  register: fo_target
+  changed_when: false
+  when: inventory_hostname == failover_target
+  tags: [failover]
+
+- name: Nothing to do if the target is already a writable non-replica
+  debug:
+    msg: "{{ failover_target }} is already the source -- no failover needed."
+  when: inventory_hostname == failover_target and 'RO=0' in fo_target.stdout and 'NOT_A_REPLICA' in fo_target.stdout
+  tags: [failover]
+
+- name: Stop here when already the source
+  meta: end_host
+  when: inventory_hostname != failover_target or ('RO=0' in fo_target.stdout and 'NOT_A_REPLICA' in fo_target.stdout)
+
+# Probed from the target over the network, as the lab admin (root is
+# localhost-only). Connection refused / timeout = old source is down = safe.
+- name: Probe the old source (split-brain guard)
+  shell: |
+    MYSQL_PWD="$ADMIN_PW" timeout 15 mysql -h {{ hostvars[fo_old].ansible_host }} -u {{ mysql_admin_user }} \
+      --connect-timeout=8 -N -e "SELECT CONCAT('OLD=up RO=', @@read_only + @@super_read_only)" 2>&1 || true
+  environment:
+    ADMIN_PW: "{{ mysql_admin_password }}"
+  register: fo_probe
+  changed_when: false
+  no_log: true
+  tags: [failover]
+
+- name: Refuse while the old source is still up and writable
+  fail:
+    msg: >-
+      Refusing FAILOVER to {{ failover_target }}: {{ fo_old }} is still reachable and WRITABLE
+      ({{ fo_probe.stdout | trim }}). Promoting now would create two writable sources.
+      Use POST /deploy/switchover for a planned move. For a drill, stop mysqld on {{ fo_old }} first.
+  when: fo_probe.stdout is search('OLD=up RO=0')
+  tags: [failover]
+
+- name: Show the guard result
+  debug:
+    msg: "old source {{ fo_old }}: {{ (fo_probe.stdout | trim | regex_replace('ERROR [0-9]+ \\(HY000\\): ', '')) or 'no answer' }}"
+  tags: [failover]
+
+- name: Apply everything already retrieved, then promote
+  shell: |
+    set -e
+    rgs=$(mysql -e "SHOW REPLICA STATUS\G" | awk -F': ' '/ Retrieved_Gtid_Set:/{print $2}' | tr -d ' \n')
+    mysql -e "STOP REPLICA IO_THREAD;"
+    if [ -n "$rgs" ]; then
+      echo "applying retrieved: $rgs"
+      mysql -N -e "SELECT CONCAT('wait=', WAIT_FOR_EXECUTED_GTID_SET('$rgs', 120))"
+    fi
+    mysql -e "STOP REPLICA; RESET REPLICA ALL; SET PERSIST super_read_only = OFF; SET PERSIST read_only = OFF;"
+    mysql -N -e "SELECT CONCAT('promoted: read_only=', @@read_only, ' gtid_executed=', REPLACE(@@gtid_executed, '\n', ''))"
+  register: fo_promote
+  failed_when: fo_promote.rc != 0 or 'wait=1' in fo_promote.stdout
+  changed_when: true
+  tags: [failover]
+
+- name: Display result
+  debug:
+    msg:
+      - "{{ fo_promote.stdout_lines }}"
+      - "{{ failover_target }} is now the source. {{ fo_old }} must NOT be started as-is: when it is back, POST /deploy/rejoin?target={{ fo_old }}"
+  tags: [failover]

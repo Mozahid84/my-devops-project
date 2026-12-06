@@ -114,3 +114,63 @@ async def get_target_hosts():
 async def ping_target_hosts():
     """TCP reachability of SSH (22) and MySQL (3306) on vm5/vm6."""
     return deployer.ping_hosts()
+
+
+
+# ---------------------------------------------------------------------------
+# DR -- switchover / failover / rejoin (docs/guides/mysql-replication-failover-implementation.md)
+# ---------------------------------------------------------------------------
+
+_TARGETS = ("vm5", "vm6")
+
+
+def _check_target(target: str) -> None:
+    if target not in _TARGETS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="target must be 'vm5' or 'vm6'")
+
+
+@router.post("/repl-status")
+async def deploy_repl_status(background_tasks: BackgroundTasks):
+    """Read-only snapshot: live topology, read-only flags, GTID sets, replica threads. Changes nothing."""
+    task_id, body = _start("repl-status", None, playbook="repl_status.yml", message="Replication status started", minutes=1)
+    background_tasks.add_task(deployer.deploy_repl_status, task_id)
+    return body
+
+
+@router.post("/switchover")
+async def deploy_switchover(background_tasks: BackgroundTasks, target: str):
+    """PLANNED role swap so `target` (vm5 or vm6) becomes the source -- zero data loss.
+    Locks the old source, waits until the target has applied its exact GTID set, promotes the
+    target, re-points the old source as a replica (TLS, auto-position) and validates.
+    Switch back = the same call with the other target."""
+    _check_target(target)
+    logger.info(f"Received deployment request - Switchover to {target}")
+    task_id, body = _start(f"switchover-{target}", None, playbook="switchover.yml",
+                           message=f"Switchover to {target} started", minutes=2, target=target)
+    background_tasks.add_task(deployer.deploy_switchover, task_id, target)
+    return body
+
+
+@router.post("/failover")
+async def deploy_failover(background_tasks: BackgroundTasks, target: str):
+    """FORCED promotion of `target` when the current source is DOWN. Refuses if the old source
+    still answers as writable (split-brain guard). Unshipped transactions on the old source are
+    lost. Afterwards bring the old source back with /rejoin -- never just start it."""
+    _check_target(target)
+    logger.info(f"Received deployment request - Failover to {target}")
+    task_id, body = _start(f"failover-{target}", None, playbook="failover.yml",
+                           message=f"Failover to {target} started", minutes=2, target=target)
+    background_tasks.add_task(deployer.deploy_failover, task_id, target)
+    return body
+
+
+@router.post("/rejoin")
+async def deploy_rejoin(background_tasks: BackgroundTasks, target: str):
+    """Fence `target` (read-only) and bring it back as a replica of the current source, if it has
+    no errant transactions; otherwise it stays fenced and you reseed with /backup?force_reseed=true."""
+    _check_target(target)
+    logger.info(f"Received deployment request - Rejoin {target}")
+    task_id, body = _start(f"rejoin-{target}", None, playbook="rejoin.yml",
+                           message=f"Rejoin of {target} started", minutes=2, target=target)
+    background_tasks.add_task(deployer.deploy_rejoin, task_id, target)
+    return body

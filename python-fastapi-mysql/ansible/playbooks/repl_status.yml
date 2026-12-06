@@ -1,0 +1,11 @@
+---
+- name: "Read-only replication status (changes nothing)"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run repl_status tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: repl_status.yml

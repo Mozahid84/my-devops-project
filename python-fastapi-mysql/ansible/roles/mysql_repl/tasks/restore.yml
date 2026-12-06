@@ -12,7 +12,8 @@
 
 - name: Assert the backup's GTID position file is present
   assert:
-    that: [binlog_info_stat.stat.exists]
+    that:
+      - binlog_info_stat.stat.exists
     fail_msg: "{{ backup_dir }}/xtrabackup_binlog_info missing on {{ inventory_hostname }} -- the stream did not complete."
   when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   tags: [restore, seed]
