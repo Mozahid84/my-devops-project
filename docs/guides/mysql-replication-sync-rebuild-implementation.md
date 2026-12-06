@@ -1,418 +1,430 @@
 # MySQL Replication Sync Rebuild — Implementation Guide
 
-> The reverse of
-> [`mysql-replication-failover-implementation.md`](mysql-replication-failover-implementation.md):
-> bring a host that's fallen behind — or dropped out of replication
-> entirely — back to a healthy, synchronized replica. Grounded in the same
-> live GTID pair this whole series builds on, not the generic
-> [`mysql-replication-sync-rebuild-design.md`](mysql-replication-sync-rebuild-design.md)
-> template, which defaults to "take a fresh backup and restore it" as the
-> only rebuild path. This guide does that too, as the fallback — but leads
-> with something cheaper GTID replication makes possible that the generic
-> template doesn't mention: reconnecting a diverged-but-not-really-diverged
-> host without moving any data at all. Read the failover guide first — this
-> one reuses its `POST /deploy/repl-status` endpoint for precheck/postcheck
-> rather than redefining it, the same relationship
-> [`mssql-dr-sync-rebuild-implementation.md`](mssql-dr-sync-rebuild-implementation.md)
-> and
-> [`oracle-dataguard-sync-rebuild-implementation.md`](oracle-dataguard-sync-rebuild-implementation.md)
-> have to their own failover guides.
+> **Status: built and live-tested on 2026-12-06** on `devops_VM5` /
+> `devops_VM6` (MySQL 8.4.10, XtraBackup 8.4.0-8), through
+> `python-fastapi-mysql` (`mysql-api.service`, :8002 on VM5). Commits
+> `e3dc47f` and `630c244`. The code listings are copied from the repo, and
+> all 8 test scenarios below ran for real.
 >
-> Same caveat as the rest of this series: **a plan to review, not a record
-> of a working build** — nothing here has run against `devops_VM5`/
-> `devops_VM6` yet.
+> This guide is the counterpart of
+> [`mysql-replication-failover-implementation.md`](mysql-replication-failover-implementation.md).
+> Failover moves the source role; sync-rebuild makes the *other* host a
+> healthy, in-sync replica again, whatever state it is in. It has the same
+> shape as the Oracle lab's `/sync-rebuild` (paths NONE/A/B/C) and
+> [`mssql-dr-sync-rebuild-implementation.md`](mssql-dr-sync-rebuild-implementation.md).
 
 ## Design thinking
 
-**Two genuinely different broken states, detected the MySQL-native way.**
-"Out of sync" is two problems here too, same shape as the other two DR
-series:
+**One endpoint, and it picks the cheapest safe repair:
+`POST /deploy/sync-rebuild?target=vm5|vm6[&force_reseed=true]`.** `target`
+is the broken or stale host. The other host must be the live source
+(writable and not a replica), or the call refuses. Every path ends with
+`validate.yml`.
 
-1. **Still configured as a replica, but the threads stopped** — a network
-   blip, a restart that didn't bring `START REPLICA` back with it, a
-   transient error that killed the SQL or IO thread. Fix: `START REPLICA`
-   again. Cheap, no data movement beyond catching up whatever's already in
-   the relay log.
-2. **Not configured as a replica at all** — the standard case is the **old
-   primary after a forced failover**: `failover.yml` deliberately never
-   touches the old primary, so once it's reachable again it's just sitting
-   there as a standalone writable server with no `CHANGE REPLICATION
-   SOURCE` configuration and possibly a few transactions the new primary
-   never got.
+| Path | When (checked in this order) | Repair | Data copied |
+|---|---|---|---|
+| **C** | `force_reseed=true` | XtraBackup reseed source → target | full (~72 MB, seconds) |
+| **C** | target mysqld won't start (dead or corrupt datadir) | reseed | full |
+| **C** | **errant GTIDs**: `GTID_SUBTRACT(target, source) <> ''` | reseed | full |
+| **C** | **purged gap**: `GTID_SUBTRACT(source.gtid_purged, target) <> ''`. The source no longer has binlogs the target needs, so auto-position would fail with 1236 | reseed | full |
+| **C** | SQL thread error (e.g. 1032 row not found: drift that GTIDs can't see) | reseed | full |
+| **C** | IO error 1236/13114 (source can't serve the binlog) | reseed | full |
+| **NONE** | pointed at the source, IO and SQL both `Yes` | nothing (validate only) | — |
+| **A** | pointed at the source, threads stopped, no errors | `START REPLICA` | none |
+| **B** | not replicating from the source (the old primary after a failover, `RESET REPLICA ALL`, pointed elsewhere) | fence + `CHANGE REPLICATION SOURCE` (TLS, auto-position) | none |
+| **A/B → C** | A or B didn't bring both threads up (a probe afterwards) | **escalate** to the reseed | full |
 
-`SHOW REPLICA STATUS` returning empty is this guide's membership check —
-the direct MySQL equivalent of MSSQL's `COUNT(*) FROM
-sys.availability_replicas` and Oracle's broker `SHOW DATABASE` status,
-just simpler: there's no broker tracking membership separately from the
-replica's own configuration, so the configuration itself *is* the
-membership record.
+All the checks come from MySQL itself (GTID set arithmetic and replica
+status), so there's no guessing. `GTID_SUBTRACT` answers two questions:
+- does the target have something the source doesn't?
+- does the target still need something the source threw away?
 
-**Why `GTID_SUBTRACT` is the actual mechanism this whole guide hangs off
-of.** Before reconnecting a database that fell out of replication, you need
-to answer one question: does it know about anything the current primary
-doesn't? MySQL has a built-in, deterministic answer —
-`SELECT GTID_SUBTRACT(<this host's gtid_executed>, <primary's
-gtid_executed>)` returns exactly the set of transactions this host has that
-the primary has never seen. Empty result: nothing to lose, safe to
-reconnect with `SOURCE_AUTO_POSITION=1` and no data movement at all — the
-direct MySQL analog to Oracle's `REINSTATE DATABASE`, and actually more
-certain than it: Oracle's flashback-based reinstate can still fail if the
-retention window has passed, but `GTID_SUBTRACT` gives a yes/no answer
-right now, with no time pressure attached. Non-empty result: real
-divergence, and this guide draws the same line Oracle's does — see "What
-could still go wrong" below for what's not automated past that point.
+**Why it's a separate endpoint when `/rejoin` and `/backup?force_reseed`
+exist.** Those two are the building blocks, and you have to pick the right
+one yourself. `/sync-rebuild` does the choosing. It also covers what they
+don't:
+- a dead datadir (it starts mysqld and treats "won't start" as the answer)
+- the purged-binlog gap
+- SQL-thread drift
+- stopped threads
+- run-time escalation
 
-**Why the reconnect path also sets `read_only`, closing the failover
-guide's flagged gap a second time.** The failover guide already noted
-`my.cnf.j2` never turns `read_only` on for the replica. This guide's
-Path B reconnect step sets `SET GLOBAL read_only = ON; SET GLOBAL
-super_read_only = ON;` as part of reconnecting, on the same defense-in-depth
-logic — a host being rebuilt as a replica shouldn't be silently writable in
-the meantime, regardless of whether the underlying config gap has been
-fixed yet.
+`/rejoin` stays as the strict variant: it refuses rather than reseeds.
 
-**Why full re-clone with reversed source/target isn't implemented here.**
-The generic design doc's whole rebuild path is "take a fresh XtraBackup
-snapshot and restore it" — exactly what `backup.yml`/`restore.yml` already
-do for the *initial* build. The problem is the same one the Oracle guide
-ran into: those task files hard-code vm5-as-source/vm6-as-target, so
-reusing them to rebuild a **role-reversed** vm5 (as a replica, sourced from
-vm6) needs them generalized to look up the live primary dynamically first.
-Rather than write that untested generalization here, this guide implements
-the cheap `GTID_SUBTRACT` path fully (which covers the common case — most
-forced failovers lose at most a few seconds of transactions, and a clean
-crash often loses none) and documents the divergent case as a known gap,
-the same call the Oracle guide made for the same underlying reason.
+**The target is fenced first.** If mysqld is down it is started, then
+`super_read_only=ON` is set at once, before any decision. An old primary
+that came back writable stops accepting writes immediately, so it can't
+pick up new errant transactions while it is being repaired.
 
-**Why it reuses `POST /deploy/repl-status` rather than defining its own
-precheck.** Same reasoning as the other two guides: "is this host healthy?"
-doesn't change between the failover and sync-rebuild guides — reuse it.
+**No `topology.yml` here, unlike every other playbook.** Topology refuses
+on split-brain, and repairing a stale writable old primary is exactly what
+this endpoint is for. The caller names the stale host. The other host must
+pass the "writable, not a replica" check.
 
-**Why `sync_rebuild.yml` runs against both hosts, like `switchover.yml`,
-not `--limit <target>`.** The divergence check needs to compare the broken
-host's GTID set against the *live* primary's — which means both hosts need
-to be in the same play, the same reasoning `switchover.yml` already
-established for needing both sides present at once.
+**Escalation runs in lockstep, without `block`/`rescue`.** The first
+version wrapped A/B in a `block` with a `rescue` section that set
+`rb_escalated`. Under Ansible's linear strategy, a host running `rescue`
+tasks and a host that finished the block **don't stay in step**. The source
+evaluated "escalate?" before the target's rescue had set it, so it decided
+"no reseed" and skipped the stream. Meanwhile the target restored **the
+previous seed still in `/backup/xtrabackup`**, rolling it back to old data
+(T8 below). Two fixes followed:
+1. The A/B attempt is non-fatal: `replication.yml`'s wait task gets
+   `ignore_errors` when `repl_wait_strict=false`. Then **one probe** of the
+   target decides, with all hosts in lockstep.
+2. `restore.yml` refuses any backup the source didn't stream successfully
+   **in this run** (`hostvars[source].xb_stream is succeeded`). After a
+   restore it **empties** `backup_dir`, so a stale seed can't be picked up
+   later by any path.
 
-## Prerequisites
-
-- The replication pair from `mysql-fastapi-build-from-scratch.md`, built
-  and (at some point) healthy — confirm with `POST /deploy/repl-status`.
-- A replica that actually needs rebuilding — the easiest way to get one on
-  purpose, for practicing this: follow the failover guide's forced-failover
-  drill (shut down vm5, then `POST /deploy/failover?target=vm6`, then bring
-  vm5 back up). vm5 is now the broken host this guide fixes.
+**An extra-var called `force_reseed` would break path C.** Extra-vars beat
+the `include_tasks` vars that path C uses (`force_reseed: true`). So the
+API passes the user's choice as `rebuild_force_reseed`.
 
 ## Stage-by-stage code
 
-### 1. New role task: `ansible/roles/mysql_repl/tasks/sync_rebuild.yml`
-
-Runs against both hosts in one play, same shape as `switchover.yml` —
-receives `rebuild_target` as an extra-var naming the broken host; the other
-host is queried live to find the current primary.
+### `ansible/roles/mysql_repl/tasks/sync_rebuild.yml`
 
 ```yaml
 ---
-# Resynchronize or reconnect a host that has fallen behind or dropped out
-# of replication entirely. Runs against both hosts; rebuild_target
-# (extra-var) names the broken host being rebuilt.
+# DR sync / rebuild: bring rebuild_target back as a healthy, in-sync replica
+# of the current source using the CHEAPEST SAFE repair. Runs on both hosts;
+# rebuild_target (extra-var) = the broken / stale host, the other host must be
+# the live source (writable, not a replica).
+#
+# Decision (MySQL-native, from GTID sets and replica status -- no guessing):
+#   NONE  target already replicates from the source, both threads running
+#   A     still pointed at the source, threads stopped, no errors   -> START REPLICA
+#   B     not replicating from the source (old primary after a      -> fence + CHANGE REPLICATION
+#         failover, RESET REPLICA ALL, pointed elsewhere)              SOURCE (no data copied)
+#   C     reseed with XtraBackup source -> target when ANY of:
+#           - rebuild_force_reseed=true
+#           - target mysqld won't start (broken datadir)
+#           - errant GTIDs:  GTID_SUBTRACT(target, source) <> ''   (target has commits the source lacks)
+#           - purged gap:    GTID_SUBTRACT(source.gtid_purged, target) <> ''
+#                            (source no longer has the binlogs the target needs -> auto-position fails, 1236)
+#           - SQL thread error (data drift GTIDs can't see, e.g. 1032 row not found)
+#           - IO error 1236/13114 (source can't serve the binlog)
+#         and as an ESCALATION when A or B fails at run time (rescue).
+# Every path ends with validate.yml (marker row source -> target).
+#
+# Deliberately NOT topology.yml: that refuses on split-brain, and fixing a
+# stale writable old primary is exactly what this is for -- the caller names it.
 
-- name: Verify MySQL connectivity
-  shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "SELECT 1;"
-  register: connectivity_check
-  retries: 5
-  delay: 5
-  until: connectivity_check.rc == 0
-  changed_when: false
-  tags:
-    - sync_rebuild
+- name: Require rebuild_target
+  assert:
+    that:
+      - rebuild_target is defined
+      - "rebuild_target in groups['mysql_servers']"
+    fail_msg: "Pass -e rebuild_target=vm5|vm6 (the host to resync/rebuild as a replica)."
+  run_once: true
+  tags: [sync_rebuild]
 
-- name: Get this host's GTID-executed set (needed by both hosts for the divergence check)
-  shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "SELECT @@GLOBAL.gtid_executed;" -N -B
-  register: gtid_executed_check
-  changed_when: false
-  tags:
-    - sync_rebuild
-
-- name: Determine the live primary (the other host in the pair)
+- name: Name the source
   set_fact:
-    live_primary_host: "{{ (groups['mysql_servers'] | difference([rebuild_target]))[0] }}"
-  tags:
-    - sync_rebuild
+    rb_source: "{{ (groups['mysql_servers'] | difference([rebuild_target])) | first }}"
+  tags: [sync_rebuild]
 
-- name: Check the rebuild target's current replica configuration
+- name: The source must be up, writable and not a replica
   shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "SHOW REPLICA STATUS\G"
-  register: replica_status_check
+    mysql -N -e "SELECT CONCAT('RO=', @@read_only + @@super_read_only)"
+    echo "REPLICA_ROWS=$(mysql -e 'SHOW REPLICA STATUS\G' | grep -c Source_Host)"
+    mysql -N -e "SELECT CONCAT('EXEC=', REPLACE(@@gtid_executed, CHAR(10), ''))"
+    mysql -N -e "SELECT CONCAT('PURGED=', REPLACE(@@gtid_purged, CHAR(10), ''))"
+  register: rb_sstate
+  changed_when: false
+  failed_when: rb_sstate.rc != 0 or 'RO=0' not in rb_sstate.stdout or 'REPLICA_ROWS=0' not in rb_sstate.stdout
+  when: inventory_hostname == rb_source
+  tags: [sync_rebuild]
+
+# A stopped (crashed, or stopped after a failover) target is started so it can
+# be inspected; if it won't start, that is itself the answer (path C).
+- name: Start mysqld on the target if it is down
+  shell: |
+    systemctl is-active --quiet mysqld || timeout 150 systemctl start mysqld || true
+    systemctl is-active mysqld || true
+  register: rb_start
   changed_when: false
   when: inventory_hostname == rebuild_target
-  tags:
-    - sync_rebuild
+  tags: [sync_rebuild]
 
-# --- Path A: still configured, threads just stopped ---
-
-- name: Restart replica threads (still configured, just stopped)
+- name: Fence the target read-only straight away (no writes while it is being repaired)
   shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "START REPLICA;"
-  when: inventory_hostname == rebuild_target and (replica_status_check.stdout | trim) != ''
-  changed_when: true
-  tags:
-    - sync_rebuild
-
-# --- Path B: not configured at all -- check for divergence, then reconnect ---
-
-- name: Check the target for GTIDs the live primary has never seen (divergence)
-  shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "
-    SELECT GTID_SUBTRACT('{{ gtid_executed_check.stdout }}', '{{ hostvars[live_primary_host].gtid_executed_check.stdout }}');
-    " -N -B
-  register: divergence_check
-  when: inventory_hostname == rebuild_target and (replica_status_check.stdout | trim) == ''
-  changed_when: false
-  tags:
-    - sync_rebuild
-
-- name: Fail clearly if the target has diverged from the live primary
-  fail:
-    msg: >-
-      {{ rebuild_target }} has committed transactions the current primary
-      ({{ live_primary_host }}) has never seen (GTID_SUBTRACT returned
-      "{{ divergence_check.stdout }}"). This guide's automation stops here
-      -- a full re-clone with reversed source/target isn't implemented yet,
-      see "What could still go wrong" in this doc for the manual fallback.
-  when: inventory_hostname == rebuild_target and (replica_status_check.stdout | trim) == '' and (divergence_check.stdout | trim) != ''
-  tags:
-    - sync_rebuild
-
-- name: Reconnect the target to the live primary (no divergence -- safe to auto-position)
-  shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "
-    CHANGE REPLICATION SOURCE TO
-      SOURCE_HOST='{{ hostvars[live_primary_host].ansible_host }}',
-      SOURCE_PORT={{ mysql_port }},
-      SOURCE_USER='{{ mysql_repl_user }}',
-      SOURCE_PASSWORD='{{ mysql_repl_password }}',
-      SOURCE_AUTO_POSITION=1;
-    SET GLOBAL read_only = ON;
-    SET GLOBAL super_read_only = ON;
-    START REPLICA;
-    "
-  when: inventory_hostname == rebuild_target and (replica_status_check.stdout | trim) == '' and (divergence_check.stdout | trim) == ''
-  changed_when: true
-  tags:
-    - sync_rebuild
-
-# --- Verify, either path ---
-
-- name: Wait for replica threads to report healthy
-  shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "SHOW REPLICA STATUS\G" | grep -E "Replica_IO_Running|Replica_SQL_Running"
-  register: final_replica_check
-  retries: 30
-  delay: 10
-  until: "'Replica_IO_Running: Yes' in final_replica_check.stdout and 'Replica_SQL_Running: Yes' in final_replica_check.stdout"
+    mysql -N -e "SELECT 1" >/dev/null 2>&1 || { echo DOWN; exit 0; }
+    if [ "$(mysql -N -e 'SELECT @@super_read_only')" != "1" ]; then
+      mysql -e "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;" && echo FENCED
+    fi
+  register: rb_fence
+  changed_when: "'FENCED' in rb_fence.stdout"
   when: inventory_hostname == rebuild_target
-  changed_when: false
-  tags:
-    - sync_rebuild
+  tags: [sync_rebuild]
 
-- name: Display final replica status
+- name: Target state
   shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "SHOW REPLICA STATUS\G"
-  register: final_status_display
-  when: inventory_hostname == rebuild_target
+    if ! mysql -N -e "SELECT 1" >/dev/null 2>&1; then echo "UP=no"; exit 0; fi
+    echo "UP=yes"
+    mysql -N -e "SELECT CONCAT('EXEC=', REPLACE(@@gtid_executed, CHAR(10), ''))"
+    mysql -e "SHOW REPLICA STATUS\G" | awk -F': ' '/^ *(Source_Host|Replica_IO_Running|Replica_SQL_Running|Last_IO_Errno|Last_SQL_Errno|Last_SQL_Error):/{sub(/^ +/, "", $1); print $1 "=" $2}'
+  register: rb_tstate
   changed_when: false
-  tags:
-    - sync_rebuild
+  when: inventory_hostname == rebuild_target
+  tags: [sync_rebuild]
 
-- name: Show result
+- name: Parse the target state (key=value lines -> dict)
+  set_fact:
+    rb_t: >-
+      {%- set d = {} -%}{%- for l in rb_tstate.stdout_lines if '=' in l -%}{%- set _ = d.update({l.split('=', 1)[0]: l.split('=', 1)[1]}) -%}{%- endfor -%}{{ d }}
+  when: inventory_hostname == rebuild_target
+  tags: [sync_rebuild]
+
+- name: Parse the source state
+  set_fact:
+    rb_s: >-
+      {%- set d = {} -%}{%- for l in rb_sstate.stdout_lines if '=' in l -%}{%- set _ = d.update({l.split('=', 1)[0]: l.split('=', 1)[1]}) -%}{%- endfor -%}{{ d }}
+  when: inventory_hostname == rb_source
+  tags: [sync_rebuild]
+
+- name: GTID comparison on the source (errant on target / purged gap)
+  shell: |
+    mysql -N -e "SELECT CONCAT('ERRANT=', GTID_SUBTRACT('{{ hostvars[rebuild_target].rb_t.EXEC }}', '{{ rb_s.EXEC }}'))"
+    mysql -N -e "SELECT CONCAT('MISSING=', GTID_SUBTRACT('{{ rb_s.PURGED }}', '{{ hostvars[rebuild_target].rb_t.EXEC }}'))"
+  register: rb_cmp
+  changed_when: false
+  when: inventory_hostname == rb_source and hostvars[rebuild_target].rb_t.UP == 'yes'
+  tags: [sync_rebuild]
+
+- name: Parse the comparison
+  set_fact:
+    rb_c: >-
+      {%- set d = {} -%}{%- for l in rb_cmp.stdout_lines if '=' in l -%}{%- set _ = d.update({l.split('=', 1)[0]: l.split('=', 1)[1]}) -%}{%- endfor -%}{{ d }}
+  when: inventory_hostname == rb_source and rb_cmp.stdout_lines is defined
+  tags: [sync_rebuild]
+
+- name: Decide the repair path
+  set_fact:
+    rb_path: >-
+      {%- set t = hostvars[rebuild_target].rb_t -%}
+      {%- set c = hostvars[rb_source].rb_c | default({}) -%}
+      {%- set errant = c.ERRANT | default('') -%}
+      {%- set missing = c.MISSING | default('') -%}
+      {%- set src = t.Source_Host | default('') -%}
+      {%- set io = t.Replica_IO_Running | default('') -%}
+      {%- set sql = t.Replica_SQL_Running | default('') -%}
+      {%- set io_errno = t.Last_IO_Errno | default('0') -%}
+      {%- set sql_errno = t.Last_SQL_Errno | default('0') -%}
+      {%- if rebuild_force_reseed | default(false) | bool -%}C: forced (rebuild_force_reseed=true)
+      {%- elif t.UP != 'yes' -%}C: target mysqld will not start (systemd: {{ hostvars[rebuild_target].rb_start.stdout_lines | last | default('?') }})
+      {%- elif errant -%}C: errant GTIDs on the target: {{ errant }}
+      {%- elif missing -%}C: source has purged binlogs the target still needs: {{ missing }}
+      {%- elif sql_errno not in ['', '0'] -%}C: SQL thread error {{ sql_errno }} (data drift: {{ t.Last_SQL_Error | default('') | truncate(120) }})
+      {%- elif io_errno in ['1236', '13114'] -%}C: source cannot serve the binlog (IO error {{ io_errno }})
+      {%- elif src == hostvars[rb_source].ansible_host and io == 'Yes' and sql == 'Yes' -%}NONE: already in sync
+      {%- elif src == hostvars[rb_source].ansible_host -%}A: pointed at the source, threads stopped (IO={{ io }} SQL={{ sql }})
+      {%- else -%}B: not replicating from {{ rb_source }} (source_host='{{ src }}')
+      {%- endif -%}
+  tags: [sync_rebuild]
+
+- name: Show the decision
   debug:
-    msg: "{{ final_status_display.stdout_lines }}"
-  when: inventory_hostname == rebuild_target
-  tags:
-    - sync_rebuild
+    msg: "sync-rebuild {{ rebuild_target }} <- {{ rb_source }}: PATH {{ rb_path }}"
+  run_once: true
+  tags: [sync_rebuild]
+
+# ---- A / B: no data movement; if it doesn't come up, escalate to C --------
+# Deliberately not a block with a rescue section: under the linear strategy a
+# host running rescue tasks and a host that finished the block are not kept
+# in step -- the source evaluated the escalation BEFORE the target had set it,
+# skipped the stream, and the target restored a STALE backup (found live
+# 2026-12-06, test T8). Instead the attempt is non-fatal and one probe of the
+# target decides, with all hosts in lockstep.
+- name: Path A -- restart the replica threads
+  shell: mysql -e "START REPLICA;"
+  when: inventory_hostname == rebuild_target and rb_path.startswith('A')
+  changed_when: true
+  tags: [sync_rebuild]
+
+- name: Path A/B -- (re)point at the source, read-only, wait for both threads (non-fatal)
+  include_tasks: replication.yml
+  vars:
+    repl_source_host: "{{ rb_source }}"
+    repl_replica_host: "{{ rebuild_target }}"
+    repl_wait_strict: false
+  when: rb_path[0] in ['A', 'B']
+  tags: [sync_rebuild]
+
+- name: Did path A/B work? (probe the target)
+  shell: mysql -e "SHOW REPLICA STATUS\G" | grep -E "Source_Host|Replica_IO_Running:|Replica_SQL_Running:|Last_IO_Error:|Last_SQL_Error:" || true
+  register: rb_after
+  changed_when: false
+  when: inventory_hostname == rebuild_target and rb_path[0] in ['A', 'B']
+  tags: [sync_rebuild]
+
+- name: Final decision (C, or escalated from A/B)
+  set_fact:
+    rb_reseed: >-
+      {%- set a = hostvars[rebuild_target].rb_after.stdout | default('') -%}
+      {{ rb_path.startswith('C')
+         or (rb_path[0] in ['A', 'B']
+             and not (('Source_Host: ' ~ hostvars[rb_source].ansible_host) in a
+                      and 'Replica_IO_Running: Yes' in a and 'Replica_SQL_Running: Yes' in a)) }}
+  tags: [sync_rebuild]
+
+- name: Show escalation
+  debug:
+    msg: "Path {{ rb_path[0] }} failed at run time ({{ hostvars[rebuild_target].rb_after.stdout_lines | default([]) | map('trim') | select('search', 'Error: .') | list | join(' ') | truncate(200) }}) -> ESCALATING to C (XtraBackup reseed {{ rb_source }} -> {{ rebuild_target }})"
+  when: rb_reseed | bool and not rb_path.startswith('C')
+  run_once: true
+  tags: [sync_rebuild]
+
+# ---- C: XtraBackup reseed, source -> target (same tasks as /backup) --------
+- name: Path C -- stream a fresh XtraBackup of the source into the target
+  include_tasks: backup.yml
+  vars:
+    repl_source_host: "{{ rb_source }}"
+    repl_replica_host: "{{ rebuild_target }}"
+    force_reseed: true
+  when: rb_reseed | bool
+  tags: [sync_rebuild]
+
+- name: Path C -- prepare, restore, gtid_purged, fence
+  include_tasks: restore.yml
+  vars:
+    repl_source_host: "{{ rb_source }}"
+    repl_replica_host: "{{ rebuild_target }}"
+    force_reseed: true
+  when: rb_reseed | bool
+  tags: [sync_rebuild]
+
+- name: Path C -- start replication
+  include_tasks: replication.yml
+  vars:
+    repl_source_host: "{{ rb_source }}"
+    repl_replica_host: "{{ rebuild_target }}"
+  when: rb_reseed | bool
+  tags: [sync_rebuild]
+
+# ---- every path -----------------------------------------------------------
+- name: Verify end to end
+  include_tasks: validate.yml
+  vars:
+    repl_source_host: "{{ rb_source }}"
+    repl_replica_host: "{{ rebuild_target }}"
+  tags: [sync_rebuild]
+
+- name: Display result
+  debug:
+    msg: >-
+      sync-rebuild complete: {{ rebuild_target }} is an in-sync replica of {{ rb_source }}.
+      Path {{ 'C (escalated from ' ~ rb_path[0] ~ ')' if (rb_reseed | bool and not rb_path.startswith('C')) else rb_path }}
+  run_once: true
+  tags: [sync_rebuild]
 ```
 
-The `-N -B` flags on the GTID queries (`-N` skips column headers, `-B`
-gives tab-separated batch output) keep `gtid_executed_check.stdout` a clean
-string with nothing to strip before it's reused inside another SQL
-statement — worth double-checking on the first real run that a
-multi-source GTID set (comma-separated UUID:ranges) round-trips cleanly
-through the shell quoting here, the same "verify against real output"
-caveat as everywhere else uncertain in this series.
-
-### 2. New playbook: `ansible/playbooks/sync_rebuild.yml`
+### `ansible/playbooks/sync_rebuild.yml`
 
 ```yaml
 ---
-- name: Resynchronize or reconnect a MySQL host to replication
+# Both hosts; -e rebuild_target=vm5|vm6 [rebuild_force_reseed=true] (the API passes them).
+- name: "DR sync/rebuild: resync or reseed rebuild_target as a replica of the current source"
   hosts: mysql_servers
   become: yes
-  gather_facts: yes
+  gather_facts: no
 
   tasks:
-    - name: Run sync-rebuild tasks
+    - name: Run sync_rebuild tasks
       include_role:
         name: mysql_repl
         tasks_from: sync_rebuild.yml
-      tags:
-        - sync_rebuild
 ```
 
-Runs against the whole group, no `--limit` — same reasoning as
-`switchover.yml`.
+### Changes to shared tasks
 
-### 3. `app/deployer.py` addition
+- `replication.yml`: the wait for both threads has
+  `ignore_errors: "{{ not (repl_wait_strict | default(true) | bool) }}"`.
+  It stays strict everywhere except sync-rebuild.
+- `restore.yml`:
+  - "Refuse to restore a backup that was not streamed in this run" comes
+    before `--prepare`
+  - "Empty the consumed backup" comes after the fence
 
+### API
+
+`app/deployer.py`:
 ```python
-def deploy_sync_rebuild(self, task_id: str, target: str) -> None:
-    self._run_task(
-        task_id,
-        lambda: self.ansible.run_playbook(
-            "sync_rebuild.yml",
-            extra_vars={**self._build_extra_vars(), "rebuild_target": target},
-        ),
-    )
+    def deploy_sync_rebuild(self, task_id: str, target: str, force_reseed: bool = False) -> None:
+        # rebuild_force_reseed, not force_reseed: an extra-var named force_reseed
+        # would beat the playbook's own include vars for the reseed step.
+        self._run_task(task_id, lambda: self.ansible.run_playbook(
+            "sync_rebuild.yml", extra_vars={**self._build_extra_vars(), "rebuild_target": target,
+                                            "rebuild_force_reseed": bool(force_reseed)}))
 ```
 
-### 4. `app/routes/deploy.py` addition
+`app/routes/deploy.py`: `POST /api/v1/deploy/sync-rebuild?target=vm5|vm6&force_reseed=false`
+(`400` for any other target, `409` while another task runs). The tests
+(27 in total) cover:
+- the target and `rebuild_force_reseed` passthrough
+- every path present
+- no `rescue` in the file
+- the stale-backup guard
 
-```python
-@router.post("/sync-rebuild")
-async def deploy_sync_rebuild(background_tasks: BackgroundTasks, target: str):
-    """Resynchronize or reconnect `target` ('vm5' or 'vm6') to replication.
-
-    Restarts replica threads if still configured and just stopped, or
-    checks for GTID divergence against the live primary and reconnects
-    with SOURCE_AUTO_POSITION=1 if none is found.
-    """
-    if target not in ("vm5", "vm6"):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="target must be 'vm5' or 'vm6'")
-
-    logger.info(f"Received deployment request - Sync rebuild {target}")
-    try:
-        task_id = deployer.start_task(f"sync-rebuild-{target}")
-        background_tasks.add_task(deployer.deploy_sync_rebuild, task_id, target)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": f"Sync rebuild for {target} started",
-            "engine": "ansible",
-            "playbook": "sync_rebuild.yml",
-            "target": target,
-            "estimated_duration_minutes": 5,
-        }
-    except Exception as e:
-        logger.error(f"Error initiating sync rebuild: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate sync rebuild: {str(e)}")
-```
-
-(`POST /deploy/repl-status` — used below for precheck/postcheck — already
-exists from the failover guide; nothing new to add for it here.)
-
-### 5. Docs to update
-
-- [`mysql-fastapi-build-from-scratch.md`](mysql-fastapi-build-from-scratch.md) —
-  the `read_only`/`SET PERSIST` follow-up flagged in the failover guide's
-  Design thinking still applies here too; no new gap to add on top of it.
-- Once `python-fastapi-mysql/CHANGELOG.md`/`RUNBOOK.md` exist — add the
-  `sync-rebuild` addition there: the two code paths (restart vs. reconnect),
-  why it branches on `GTID_SUBTRACT` rather than a membership count, and
-  whether the reconnect path has actually been exercised against a real
-  forced-failover drill yet.
-
-## Run it — CLI
-
-**All-in-one** (the task file figures out which of the two broken states
-applies and does the right thing):
-```bash
-curl -X POST "http://localhost:8002/api/v1/deploy/sync-rebuild?target=vm5"
-tail -f logs/ansible.log
-curl http://localhost:8002/api/v1/deploy/history | jq '.executions[0]'
-```
-
-**Stage by stage** — precheck, rebuild, postcheck, same three-phase shape
-as the failover guide:
-```bash
-# 1. Precheck: confirm vm5 really is broken
-curl -X POST http://localhost:8002/api/v1/deploy/repl-status
-curl http://localhost:8002/api/v1/deploy/history | jq '.executions[0].results'
-
-# 2. Rebuild
-curl -X POST "http://localhost:8002/api/v1/deploy/sync-rebuild?target=vm5"
-curl http://localhost:8002/api/v1/deploy/history | jq '.executions[0]'
-
-# 3. Postcheck: confirm vm5 is a healthy replica again
-curl -X POST http://localhost:8002/api/v1/deploy/repl-status
-curl http://localhost:8002/api/v1/deploy/history | jq '.executions[0].results'
-```
-
-**Full DR round-trip drill** (continuing the failover guide's drill, so you
-practice the whole loop end to end):
-```bash
-# vm5 was shut down, vm6 was force-failed-over to primary (failover guide)
-sudo systemctl start mysqld   # on vm5
-
-curl -X POST "http://localhost:8002/api/v1/deploy/sync-rebuild?target=vm5"
-# vm5 is now a healthy replica again, synchronized to vm6
-
-# optional: switch back to vm5 as primary once it's healthy
-curl -X POST "http://localhost:8002/api/v1/deploy/switchover?target=vm5"
-```
-
-## Run it — Swagger UI
-
-**All-in-one:**
-1. Expand **POST /api/v1/deploy/sync-rebuild**, **Try it out**, fill
-   `target=vm5`, **Execute**.
-2. **GET /api/v1/deploy/history** → **Execute**, watch `status` go
-   `running` → `success`/`failed`.
-
-**Stage by stage:**
-1. **POST /api/v1/deploy/repl-status** → **Execute**, then
-   **GET /api/v1/deploy/history** → **Execute** to see vm5's broken state.
-2. **POST /api/v1/deploy/sync-rebuild** with `target=vm5` → **Execute**.
-3. **POST /api/v1/deploy/repl-status** → **Execute**, then
-   **GET /api/v1/deploy/history** → **Execute** to confirm vm5 is a
-   healthy replica again.
-
-## Verification
+## Run it
 
 ```bash
-# on the rebuilt host
-mysql -u root -p'<mysql_root_password>' -e "SHOW REPLICA STATUS\G" | grep -E "Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Source_Host"
+API=http://192.168.70.133:8002/api/v1/deploy
+curl -X POST "$API/sync-rebuild?target=vm6"                   # usually: the replica
+curl -X POST "$API/sync-rebuild?target=vm5"                   # after a failover: the old primary
+curl -X POST "$API/sync-rebuild?target=vm6&force_reseed=true" # always reseed
+curl -s $API/history | jq '.executions[0] | {operation,status,error}'
+# the decision, on VM5:
+grep -o 'sync-rebuild [a-z0-9]* <- [a-z0-9]*: PATH [^"]*' ~/devops/my-devops-project/python-fastapi-mysql/logs/ansible.log | tail -1
 ```
-Expect `Replica_IO_Running: Yes`, `Replica_SQL_Running: Yes`,
-`Seconds_Behind_Source: 0`, and `Source_Host` pointing at the current
-primary.
+
+In Swagger (http://192.168.70.133:8002/api/docs), open **POST
+/deploy/sync-rebuild** → Try it out → set `target` → Execute. Then poll
+**GET /deploy/history**.
+
+## Live tests (2026-12-06), each with an independent check afterwards
+
+| # | Broken how | Decision | Result |
+|---|---|---|---|
+| T1 | Healthy pair | **NONE**: already in sync | ✅ validate only |
+| T2 | `STOP REPLICA` on vm6 | **A**: threads stopped | ✅ IO/SQL Yes, lag 0 |
+| T3 | Drift: deleted row id=1 on vm6 with `sql_log_bin=0`, then updated it on vm5. SQL thread stopped with **1032** | **C**: SQL thread error 1032 | ✅ reseeded (new UUID), 15 = 15 rows, row 1 back |
+| T4 | Replica stopped, write on vm5, `FLUSH` + `PURGE BINARY LOGS BEFORE NOW()` | **A** (correct: the purge skipped the just-rotated log, timestamp in the same second, so nothing was missing) | ✅ |
+| T4b | Same, with `PURGE BINARY LOGS TO '<current>'` | **C**: source purged `cded676f…:21` | ✅ reseeded, 20 = 20 rows |
+| T5 | vm6 mysqld stopped, `mysql.ibd` moved away, so it won't start | **C**: target mysqld will not start (systemd: failed) | ✅ datadir rebuilt |
+| T6 | SIGKILL + stop vm5, `failover?target=vm6`, then sync-rebuild vm5 **while still down** | **B**: not replicating from vm6 | ✅ started, fenced, replica of vm6, same UUID (no copy) |
+| T7 | Errant write on vm5 | **C**: errant GTIDs `cded676f…:29` | ✅ **reverse** reseed vm6 → vm5, errant row gone |
+| T8 | Replica stopped, write on vm6, the binlog **file deleted from disk** (not PURGEd, so `gtid_purged` doesn't show it) | **A**, which failed at run time | ❌ escalation race: vm6 skipped the stream, vm5 **restored T7's stale seed**. Fixed in `630c244` |
+| — | Repair of that state | **C**: IO error 13114 | ✅ |
+| T8b | Same as T8, after the fix | **A**, failed with 1236 "Could not open log file", then **ESCALATING to C** | ✅ fresh stream, 29 = 29 rows, `failed=0 ignored=1` |
+| end | Index cleanup (`PURGE BINARY LOGS TO`), `switchover?target=vm5`, `full-repl` rerun | — | ✅ vm5 source, vm6 replica, 31 = 31 rows, identical GTIDs, `changed=0` (except validate's marker row) |
+
+## Verification by hand
+
+```bash
+sudo mysql -e "SELECT @@read_only, @@super_read_only, @@server_uuid, REPLACE(@@gtid_executed, CHAR(10), '')"
+sudo mysql -e "SHOW REPLICA STATUS\G" | grep -E "Source_Host|Replica_IO_Running:|Replica_SQL_Running:|Last_IO_Errno|Last_SQL_Errno|Seconds_Behind"
+sudo ls -A /backup/xtrabackup     # empty after any reseed
+```
+
+After a path C repair the target has a new `server_uuid`. This is
+intended (`auto.cnf` is removed). It's why `gtid_executed` gains an extra
+UUID each time a host that was reseeded later becomes the source.
 
 ## What could still go wrong (learning notes)
 
-- **GTID divergence is a real dead end in this pass, not just a slow
-  path.** Unlike MSSQL's automatic-seeding fallback (which always
-  eventually works, it just takes longer for a bigger database), if
-  `GTID_SUBTRACT` finds real divergence here, this guide's automation has
-  no fallback. The correct manual recovery is the same shape as Oracle's
-  documented gap: treat the host as a fresh replica build — stop it, wipe
-  its datadir, and re-run a role-reversed version of
-  `backup.yml`/`restore.yml` — but those task files hard-code
-  vm5-as-source/vm6-as-target, so rebuilding a **role-reversed** host (vm5
-  as replica, sourced from vm6) needs them generalized to look up the live
-  primary dynamically instead of assuming the original static mapping.
-  Flagging this as a known gap rather than writing untested cross-host
-  reclone logic to paper over it — the same call the Oracle sync-rebuild
-  guide made for the same underlying reason.
-- **`live_primary_host` is an assumption, not a verified fact.** This task
-  file picks "the other host in the pair" and trusts it's actually healthy
-  and writable — it doesn't independently confirm that before reconnecting
-  the target to it. Always run `POST /deploy/repl-status` first and read
-  the actual result; if both hosts are somehow unhealthy (or, worse, both
-  writable — true split-brain), reconnecting blindly could point the
-  target at the wrong side.
-- **A large replication backlog can outrun the 5-minute poll window.**
-  `retries: 30, delay: 10` in the verify step is sized for this lab's small
-  dataset — a bigger one, or a target that had accumulated a long backlog
-  before it stopped, needs a longer window or a lag-aware retry rather than
-  a fixed one.
+- **Both hosts dead or diverged.** Sync-rebuild needs one good source.
+  With none, rebuild from a backup or `full-repl` on a clean pair
+  (teardown/rewind is the next item on the tracker).
+- **A reseed drops whatever only the target had.** That's the point for
+  errant transactions, but look at them first if they could be real data:
+  the decision line prints the errant GTID set. The row data is gone once
+  the reseed has run.
+- **The A/B attempt waits up to 90 s** (18 × 5 s) before escalating. That's
+  fine in a lab. Production would watch for `Last_IO_Errno` and stop
+  waiting early.
+- **Drift that doesn't break replication is invisible.** A row changed on
+  the replica with `sql_log_bin=0` and never touched again on the source
+  causes no error. Only a checksum tool (`pt-table-checksum`) would find
+  it. The lab doesn't run one.

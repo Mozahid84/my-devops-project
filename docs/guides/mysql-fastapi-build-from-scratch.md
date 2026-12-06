@@ -20,9 +20,11 @@
 > A rerun is idempotent: the seed is skipped and `changed=0`. Every listing
 > in Parts 3–5 is the real code. The guide's first draft was written before
 > any run, and the live run corrected it in several places (see
-> [Changes from the original plan](#changes-from-the-original-plan)). Switchover / failover / rejoin / repl-status were built and drilled the
-> same day (journal #10–16,
-> [failover guide](mysql-replication-failover-implementation.md)).
+> [Changes from the original plan](#changes-from-the-original-plan)). Switchover / failover / rejoin / repl-status (journal #10–16,
+> [failover guide](mysql-replication-failover-implementation.md)) and
+> sync-rebuild (#17–20,
+> [sync-rebuild guide](mysql-replication-sync-rebuild-implementation.md)) were
+> built and drilled the same day.
 > Teardown/rewind is next.
 
 ## What you're building
@@ -630,6 +632,19 @@ never wiped by a rerun.
   when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   tags: [restore, seed]
 
+# Only restore a backup the SOURCE streamed successfully in THIS run. Without
+# this, a skipped/failed stream left the previous seed in backup_dir and the
+# replica was silently rolled back to it (found live 2026-12-06, test T8).
+- name: Refuse to restore a backup that was not streamed in this run
+  assert:
+    that:
+      - hostvars[repl_source_host].xb_stream is defined
+      - hostvars[repl_source_host].xb_stream is not skipped
+      - hostvars[repl_source_host].xb_stream is succeeded
+    fail_msg: "No successful XtraBackup stream from {{ repl_source_host }} in this run -- refusing to restore whatever is left in {{ backup_dir }}."
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
+
 - name: Assert the backup's GTID position file is present
   assert:
     that:
@@ -724,6 +739,13 @@ never wiped by a rerun.
   shell: mysql -e "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;"
   when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   changed_when: true
+  tags: [restore, seed]
+
+# Emptied, not removed: configure.yml owns the directory (stays changed=0).
+- name: Empty the consumed backup (no stale seed can be restored later)
+  shell: find {{ backup_dir }} -mindepth 1 -delete
+  changed_when: true
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   tags: [restore, seed]
 
 - name: Show the replica's GTID position
@@ -837,6 +859,9 @@ missed, both needed on these VMs:
   delay: 5
   until: "'Replica_IO_Running: Yes' in repl_status.stdout and 'Replica_SQL_Running: Yes' in repl_status.stdout"
   changed_when: false
+  # sync_rebuild.yml sets repl_wait_strict=false and decides itself (escalation to a reseed):
+  # a failed host there must not drop out of the play.
+  ignore_errors: "{{ not (repl_wait_strict | default(true) | bool) }}"
   when: inventory_hostname == repl_replica_host
   tags: [replication]
 
@@ -1495,6 +1520,13 @@ class AnsibleMysqlDeployer:
         self._run_task(task_id, lambda: self.ansible.run_playbook(
             "rejoin.yml", extra_vars={**self._build_extra_vars(), "rejoin_target": target}))
 
+    def deploy_sync_rebuild(self, task_id: str, target: str, force_reseed: bool = False) -> None:
+        # rebuild_force_reseed, not force_reseed: an extra-var named force_reseed
+        # would beat the playbook's own include vars for the reseed step.
+        self._run_task(task_id, lambda: self.ansible.run_playbook(
+            "sync_rebuild.yml", extra_vars={**self._build_extra_vars(), "rebuild_target": target,
+                                            "rebuild_force_reseed": bool(force_reseed)}))
+
     # ---------------- info ----------------
 
     def get_hosts(self) -> Dict:
@@ -1726,6 +1758,21 @@ async def deploy_rejoin(background_tasks: BackgroundTasks, target: str):
                            message=f"Rejoin of {target} started", minutes=2, target=target)
     background_tasks.add_task(deployer.deploy_rejoin, task_id, target)
     return body
+
+
+@router.post("/sync-rebuild")
+async def deploy_sync_rebuild(background_tasks: BackgroundTasks, target: str, force_reseed: bool = False):
+    """DR sync/rebuild: make `target` an in-sync replica of the current source with the cheapest SAFE repair.
+    NONE already in sync | A threads stopped -> START REPLICA | B not replicating (e.g. old primary after a
+    failover) -> fence + re-point, no data copied | C XtraBackup reseed when the target has errant GTIDs, the
+    source purged binlogs it needs, the SQL thread hit data drift, mysqld won't start, or force_reseed=true.
+    A/B escalate to C automatically if they fail. Ends with validate."""
+    _check_target(target)
+    logger.info(f"Received deployment request - Sync/rebuild {target} (force_reseed={force_reseed})")
+    task_id, body = _start(f"sync-rebuild-{target}", None, playbook="sync_rebuild.yml",
+                           message=f"Sync/rebuild of {target} started", minutes=5, target=target, force_reseed=force_reseed)
+    background_tasks.add_task(deployer.deploy_sync_rebuild, task_id, target, force_reseed)
+    return body
 ```
 
 Four write endpoints — `install`, `backup`, `replication`, plus the
@@ -1942,6 +1989,7 @@ Teardown/rewind/reset-baseline:
 | Hand-started uvicorn | `mysql-api.service` + SELinux `bin_t` for the venv + firewalld 8002 |
 | Switchover/failover (separate guide) built here too | `topology.yml` (live source detection, split-brain refusal) runs first in site/backup/replication/validate; `switchover`/`failover`/`rejoin`/`repl-status` endpoints. See [`mysql-replication-failover-implementation.md`](mysql-replication-failover-implementation.md) |
 | Seed stream only vm5 → vm6 | SSH key **mesh** (each host's devops key on every host), so a reseed also works vm6 → vm5; stream fails loudly (`set -eo pipefail`, `completed OK!`) |
+| Sync-rebuild guide: reconnect only, reseed of a role-reversed host "not implemented" | `/sync-rebuild` chooses NONE/A/B/C from GTID arithmetic and replica status, reseeds in either direction, escalates A/B → C. See [`mysql-replication-sync-rebuild-implementation.md`](mysql-replication-sync-rebuild-implementation.md) |
 | Restore keeps the datadir's config files | Also deletes `mysqld-auto.cnf` (the source's SET PERSIST values) and fences the replica read-only |
 | App layer from the plan | Ported from `python-fastapi-oracle-dg`: atomic 409 guard, failed status on rc≠0, masking, `logs/latest?source=ansible`, `ansible-playbook` found beside the venv's python |
 
@@ -1967,6 +2015,10 @@ Teardown/rewind/reset-baseline:
 | 14 | Errant write on vm5, then `rejoin`: **refused** (errant GTID `…:24`). The reseed vm6 → vm5 **silently streamed nothing** (no vm6 → vm5 SSH key; rc 0 because `pipefail` without `-e`); the next assert caught it. `/replication` then re-pointed the diverged vm5 and **reported success**. Fixed: stream fails loudly, SSH key mesh, errant-GTID guard in `replication.yml` (20 tests) | ❌ → fixed | `5a1ad8a` |
 | 15 | Reverse reseed worked, **but vm5 came back writable**: `mysqld-auto.cnf` was copied from the promoted vm6. Split-brain refusal on the next step. Fixed: restore removes `mysqld-auto.cnf` and fences the replica (21 tests) | ❌ → fixed | `961686e` |
 | 16 | Rejoin vm5, reverse reseed again (stayed read-only), replication, `switchover?target=vm5`, `validate`: vm5 source `0/0`, vm6 `1/1`, 11 rows both, errant row gone, identical GTIDs, TLS, lag 0 | ✅ | n/a |
+| 17 | Built `/sync-rebuild?target=[&force_reseed]`: NONE / A start threads / B re-point / C XtraBackup reseed (errant GTIDs, purged-binlog gap, SQL drift, dead datadir, forced), with A/B → C escalation. 25 tests | ✅ | `e3dc47f` |
+| 18 | Live T1–T7: NONE (healthy), A (`STOP REPLICA`), C on SQL error 1032 (drift made with `sql_log_bin=0`), C on purged gap (`PURGE BINARY LOGS TO`), C on dead datadir (`mysql.ibd` moved away), B on the old primary after a real failover (started while still down, fenced, no copy), C on errant GTIDs (reverse reseed vm6 → vm5). All verified independently | ✅ | n/a |
+| 19 | T8, binlog file deleted from disk so path A fails at run time: **escalation race**. The `rescue` set the flag on vm5 *after* vm6 had already decided "no reseed", so vm6 skipped the stream and **vm5 restored the stale T7 seed** left in `/backup/xtrabackup` (rolled back to old data). Fixed: lockstep probe instead of `rescue`; restore refuses a backup not streamed in this run and empties `backup_dir` afterwards. 27 tests | ❌ → fixed | `630c244` |
+| 20 | T8b after the fix: A, then 1236 "Could not open log file", then ESCALATING to C, fresh stream, 29 = 29 rows. Cleaned vm6's binlog index (`PURGE BINARY LOGS TO`), `switchover?target=vm5`, `full-repl` rerun `changed=0`: vm5 source, vm6 replica, 31 = 31 rows, identical GTIDs | ✅ | n/a |
 
 ## Current state snapshot (2026-12-06, after the DR drill)
 
@@ -1976,8 +2028,8 @@ Teardown/rewind/reset-baseline:
 | MySQL / XtraBackup | 8.4.10 / 8.4.0-8 | 8.4.10 / 8.4.0-8 |
 | server_id / read-only | 1 / `read_only=0` | 2 / `super_read_only=1` |
 | Replication | — | GTID auto-position from 192.168.70.133, TLS, lag 0 |
-| server_uuid | `cded676f…` (new: reseeded from vm6 in the drill) | `9d5b68e3…` |
-| DR endpoints | `switchover` / `failover` / `rejoin` / `repl-status` live-tested both directions | |
+| server_uuid | `529662a9…` (reseeded in sync-rebuild T8b) | `b6babb7c…` (reseeded in T5) |
+| DR endpoints | `switchover` / `failover` / `rejoin` / `sync-rebuild` / `repl-status` live-tested both directions | |
 | Services | `mysqld` enabled, `mysql-api.service` :8002 | `mysqld` enabled |
 | SELinux / firewall | enforcing / 3306, 8002 | enforcing / 3306 |
 | Config | `/etc/my.cnf.d/lab-replication.cnf`, root creds `/root/.my.cnf` (0600) | same |
@@ -2030,6 +2082,26 @@ Teardown/rewind/reset-baseline:
 - **Direction-agnostic code needs direction-agnostic plumbing.** The seed
   stream runs `ssh <replica>` *from the source*, so every host needs a key
   for every other host (key mesh), not just controller → vm6.
+- **Let GTID arithmetic choose the repair.** `GTID_SUBTRACT(target, source)`
+  finds errant transactions. `GTID_SUBTRACT(source.gtid_purged, target)`
+  finds the "source threw away what the target still needs" gap *before*
+  replication fails with 1236. Add SQL-thread errors (drift) and "mysqld
+  won't start", and the cheapest safe repair follows.
+- **Never `rescue` when other hosts depend on the outcome.** Under the
+  linear strategy a host running rescue tasks and the other hosts are not
+  kept in step. The source read the escalation flag before the target had
+  set it. Make the attempt non-fatal, then probe and decide in lockstep.
+- **A restore must prove its backup is from this run.** A leftover seed in
+  `backup_dir` was restored silently and rolled the replica back. Check that
+  the source's stream task succeeded in this run, and empty the directory
+  after restoring.
+- **Extra-vars beat `include_tasks` vars.** An API parameter named like a
+  role variable (`force_reseed`) would override the playbook's own
+  `force_reseed: true`. Give it its own name (`rebuild_force_reseed`).
+- **MySQL 8.4 removed `SHOW MASTER STATUS`.** Use `SHOW BINARY LOG STATUS`.
+  `PURGE BINARY LOGS BEFORE NOW()` can skip a log rotated the same second;
+  `PURGE BINARY LOGS TO '<file>'` is exact and also cleans index entries for
+  files deleted by hand.
 - **Drill with real crashes:** `systemctl kill -s SIGKILL mysqld` then
   `systemctl stop` (otherwise `Restart=on-failure` brings it back), and
   write markers right before the crash to measure data loss.
@@ -2039,7 +2111,7 @@ Teardown/rewind/reset-baseline:
 | # | Item | Status |
 |---|---|---|
 | 1 | Switchover / failover / rejoin / repl-status (per `mysql-replication-failover-implementation.md`) | ✅ 2026-12-06, drill passed both directions (`b56ab0c`, `5a1ad8a`, `961686e`) |
-| 2 | Sync-rebuild per `mysql-replication-sync-rebuild-implementation.md` | ◐ mostly covered: `/rejoin` (clean case) + `/backup?force_reseed=true` (diverged case, works in both directions). Left: decide whether a single `/sync-rebuild` endpoint (rejoin, else reseed) is still wanted |
+| 2 | Sync-rebuild per `mysql-replication-sync-rebuild-implementation.md` | ✅ 2026-12-06: `/sync-rebuild?target=` NONE/A/B/C + escalation, 8 live scenarios (`e3dc47f`, `630c244`) |
 | 3 | Teardown / rewind / reset-baseline per `mysql-rewind-and-teardown-implementation.md` | ☐ |
 | 4 | MySQL Workbench connections on the Windows host (Workbench 26.10) | ☐ user adds 2 connections (26.10 steps below) |
 | 5 | Optional: 4 GB RAM like the other VMs (user chose to keep 3 GB) | — |

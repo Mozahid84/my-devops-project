@@ -80,8 +80,10 @@ does three things:
 
 If the host has errant GTIDs, it stays fenced and the answer is a reseed
 (`POST /deploy/backup?force_reseed=true`). Topology detection makes that
-reseed run in the right direction, now vm6 → vm5. This covers what the
-separate sync-rebuild guide planned for the common case.
+reseed run in the right direction, now vm6 → vm5. For a one-call version that picks between re-point and reseed by itself (and
+also handles stopped threads, SQL drift, purged binlogs and a dead datadir), use
+`/sync-rebuild?target=`. See
+[`mysql-replication-sync-rebuild-implementation.md`](mysql-replication-sync-rebuild-implementation.md).
 
 **The errant check lives in `replication.yml` too.** In the drill,
 `/replication` re-pointed a diverged vm5 at vm6 and reported **success**.
