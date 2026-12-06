@@ -1,0 +1,73 @@
+---
+# Point the replica at the source (GTID auto-position), start it, and make the
+# replica read-only / the source writable. Idempotent: skips CHANGE
+# REPLICATION SOURCE when the replica already replicates from this source.
+
+- name: Make the source writable (SET PERSIST survives restarts)
+  shell: |
+    if [ "$(mysql -N -e 'SELECT @@super_read_only + @@read_only')" != "0" ]; then
+      mysql -e "SET PERSIST super_read_only = OFF; SET PERSIST read_only = OFF;" && echo CHANGED
+    fi
+  register: source_rw
+  changed_when: "'CHANGED' in source_rw.stdout"
+  when: inventory_hostname == repl_source_host
+  tags: [replication]
+
+- name: Current replica state
+  shell: mysql -e "SHOW REPLICA STATUS\G" | grep -E "Source_Host|Replica_IO_Running:|Replica_SQL_Running:" || true
+  register: repl_before
+  changed_when: false
+  when: inventory_hostname == repl_replica_host
+  tags: [replication]
+
+# caching_sha2_password (8.4 default) refuses a non-TLS login without the
+# source's RSA key: SOURCE_SSL=1 uses the server's auto-generated certs,
+# GET_SOURCE_PUBLIC_KEY=1 covers the RSA-key exchange path as well.
+- name: Configure the replication source (GTID auto-position, TLS)
+  shell: |
+    mysql -e "STOP REPLICA;
+      CHANGE REPLICATION SOURCE TO
+        SOURCE_HOST='{{ hostvars[repl_source_host].ansible_host }}',
+        SOURCE_PORT={{ mysql_port }},
+        SOURCE_USER='{{ mysql_repl_user }}',
+        SOURCE_PASSWORD='{{ mysql_repl_password }}',
+        SOURCE_AUTO_POSITION=1,
+        SOURCE_SSL=1,
+        GET_SOURCE_PUBLIC_KEY=1,
+        SOURCE_CONNECT_RETRY=10,
+        SOURCE_RETRY_COUNT=8640;
+      START REPLICA;"
+  no_log: true
+  when: >-
+    inventory_hostname == repl_replica_host and (
+      ('Source_Host: ' ~ hostvars[repl_source_host].ansible_host) not in repl_before.stdout
+      or 'Replica_IO_Running: Yes' not in repl_before.stdout
+      or 'Replica_SQL_Running: Yes' not in repl_before.stdout)
+  changed_when: true
+  tags: [replication]
+
+- name: Make the replica read-only (super_read_only also blocks SUPER users)
+  shell: |
+    if [ "$(mysql -N -e 'SELECT @@super_read_only')" != "1" ]; then
+      mysql -e "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;" && echo CHANGED
+    fi
+  register: replica_ro
+  changed_when: "'CHANGED' in replica_ro.stdout"
+  when: inventory_hostname == repl_replica_host
+  tags: [replication]
+
+- name: Wait for both replica threads to run
+  shell: mysql -e "SHOW REPLICA STATUS\G"
+  register: repl_status
+  retries: 18
+  delay: 5
+  until: "'Replica_IO_Running: Yes' in repl_status.stdout and 'Replica_SQL_Running: Yes' in repl_status.stdout"
+  changed_when: false
+  when: inventory_hostname == repl_replica_host
+  tags: [replication]
+
+- name: Show the key replica status fields
+  debug:
+    msg: "{{ repl_status.stdout_lines | map('trim') | select('search', '^(Source_Host|Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Last_IO_Error|Last_SQL_Error|Auto_Position|Source_SSL_Allowed|Retrieved_Gtid_Set|Executed_Gtid_Set):') | list }}"
+  when: inventory_hostname == repl_replica_host
+  tags: [replication]

@@ -1,0 +1,15 @@
+---
+- name: "Seed the replica: stream a hot XtraBackup of the source and restore it (skipped if already replicating)"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run backup tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: backup.yml
+    - name: Run restore tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: restore.yml

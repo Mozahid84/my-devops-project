@@ -1,0 +1,24 @@
+# {{ ansible_managed | default('Managed by Ansible') }} -- mysql_repl role
+[mysqld]
+server-id = {{ server_id }}
+port = {{ mysql_port }}
+datadir = {{ data_dir }}
+socket = /var/lib/mysql/mysql.sock
+log-error = {{ log_dir }}/mysqld.log
+pid-file = /var/run/mysqld/mysqld.pid
+report_host = {{ ansible_host }}
+
+# Binary logging + GTID -- required for XtraBackup seeding + auto-position replication
+log_bin = mysql-bin
+relay_log = relay-bin
+binlog_format = ROW
+gtid_mode = ON
+enforce_gtid_consistency = ON
+log_replica_updates = ON
+binlog_expire_logs_seconds = 604800
+
+innodb_buffer_pool_size = {{ innodb_buffer_pool_size }}
+
+bind-address = 0.0.0.0
+# read_only / super_read_only are set at runtime (SET PERSIST) by replication.yml,
+# so a promotion only has to flip them -- not edit this file.

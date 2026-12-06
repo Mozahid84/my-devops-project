@@ -1,0 +1,101 @@
+---
+# Seed step 2 of 2, on the REPLICA: prepare the streamed backup, replace the
+# datadir with it, and set gtid_purged from the backup's GTID position.
+# Only runs when backup.yml decided a seed was needed.
+
+- name: Verify the streamed backup arrived
+  stat:
+    path: "{{ backup_dir }}/xtrabackup_binlog_info"
+  register: binlog_info_stat
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
+
+- name: Assert the backup's GTID position file is present
+  assert:
+    that: [binlog_info_stat.stat.exists]
+    fail_msg: "{{ backup_dir }}/xtrabackup_binlog_info missing on {{ inventory_hostname }} -- the stream did not complete."
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
+
+- name: Prepare the backup (apply redo -- makes it consistent)
+  shell: xtrabackup --prepare --target-dir={{ backup_dir }} 2>&1 | tail -2
+  register: xb_prepare
+  failed_when: xb_prepare.rc != 0 or 'completed OK' not in xb_prepare.stdout
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  changed_when: true
+  tags: [restore, seed]
+
+- name: Stop mysqld on the replica
+  systemd:
+    name: mysqld
+    state: stopped
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
+
+- name: Empty the datadir (copy-back requires an empty target)
+  shell: find {{ data_dir }} -mindepth 1 -delete
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  changed_when: true
+  tags: [restore, seed]
+
+- name: Copy the prepared backup into the datadir
+  shell: xtrabackup --copy-back --target-dir={{ backup_dir }} --datadir={{ data_dir }} 2>&1 | tail -1
+  register: xb_copyback
+  failed_when: xb_copyback.rc != 0 or 'completed OK' not in xb_copyback.stdout
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  changed_when: true
+  tags: [restore, seed]
+
+# auto.cnf holds server_uuid; a replica must not share the source's UUID.
+# SELinux (enforcing): files written by xtrabackup as root don't get
+# mysqld_db_t on their own -- without restorecon mysqld can't read them.
+- name: Ownership, fresh server_uuid, SELinux labels
+  shell: |
+    rm -f {{ data_dir }}/auto.cnf
+    chown -R mysql:mysql {{ data_dir }}
+    chmod 0751 {{ data_dir }}
+    restorecon -R {{ data_dir }}
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  changed_when: true
+  tags: [restore, seed, selinux]
+
+- name: Start mysqld with the restored data
+  systemd:
+    name: mysqld
+    state: started
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
+
+- name: Wait for MySQL on the replica
+  wait_for:
+    port: "{{ mysql_port }}"
+    timeout: 120
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
+
+# xtrabackup_binlog_info is "<file>\t<pos>\t<gtid set>"; a GTID set with
+# several source UUIDs continues on following lines. Join everything after
+# the position (the guide's awk '{print $NF}' only took the last fragment).
+- name: Read the GTID set captured at backup time
+  shell: |
+    awk -F'\t' 'NR==1{for(i=3;i<=NF;i++) printf "%s", $i; next} {printf "%s", $0} END{print ""}' \
+      {{ backup_dir }}/xtrabackup_binlog_info | tr -d ' '
+  register: captured_gtid_set
+  changed_when: false
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
+
+- name: Set gtid_purged to the backup's position
+  shell: |
+    mysql -e "RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged = '{{ captured_gtid_set.stdout | trim }}';"
+    mysql -N -e "SELECT CONCAT('gtid_executed=', @@gtid_executed, ' uuid=', @@server_uuid)"
+  register: gtid_set
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool) and (captured_gtid_set.stdout | trim) != ''
+  changed_when: true
+  tags: [restore, seed]
+
+- name: Show the replica's GTID position
+  debug:
+    msg: "{{ gtid_set.stdout_lines | default(['no seed this run']) }}"
+  when: inventory_hostname == repl_replica_host
+  tags: [restore, seed]

@@ -1,0 +1,78 @@
+---
+# Lab config (server_id, GTID, binlog, log location) + firewall. Both hosts.
+
+- name: Create the log and backup directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0750'
+  loop:
+    - "{{ log_dir }}"
+    - "{{ backup_dir }}"
+  tags: [configure, directories]
+
+# SELinux is ENFORCING on these VMs. The policy already maps
+# /var/log/mysql(/.*)? to mysqld_log_t, but a freshly created directory keeps
+# its parent's label until restorecon -- mysqld then can't open its error log.
+- name: Apply SELinux labels to the MySQL log directory
+  command: restorecon -R {{ log_dir }}
+  register: log_restorecon
+  changed_when: log_restorecon.stdout | length > 0
+  tags: [configure, selinux]
+
+- name: Make sure /etc/my.cnf includes /etc/my.cnf.d
+  lineinfile:
+    path: /etc/my.cnf
+    line: "!includedir /etc/my.cnf.d"
+    create: no
+  notify: restart mysqld
+  tags: [configure]
+
+- name: Render the lab replication config
+  template:
+    src: my.cnf.j2
+    dest: /etc/my.cnf.d/lab-replication.cnf
+    owner: root
+    group: root
+    mode: '0644'
+  notify: restart mysqld
+  tags: [configure]
+
+- name: Apply configuration changes now
+  meta: flush_handlers
+  tags: [configure]
+
+- name: Wait for MySQL after a restart
+  wait_for:
+    port: "{{ mysql_port }}"
+    timeout: 120
+  tags: [configure]
+
+- name: Confirm the running settings
+  shell: mysql -N -e "SELECT CONCAT('server_id=', @@server_id, ' gtid_mode=', @@gtid_mode, ' log_bin=', @@log_bin, ' uuid=', @@server_uuid)"
+  register: running_settings
+  changed_when: false
+  tags: [configure, verify]
+
+- name: Display running settings
+  debug:
+    msg: "{{ inventory_hostname }}: {{ running_settings.stdout }}"
+  tags: [configure, verify]
+
+- name: Check firewalld status
+  command: systemctl is-active firewalld
+  register: firewalld_status
+  failed_when: false
+  changed_when: false
+  tags: [configure, firewall]
+
+- name: Open the MySQL port in firewalld
+  firewalld:
+    port: "{{ mysql_port }}/tcp"
+    permanent: yes
+    immediate: yes
+    state: enabled
+  when: firewalld_status.stdout | trim == 'active'
+  tags: [configure, firewall]

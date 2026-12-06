@@ -1,0 +1,57 @@
+---
+# Seed step 1 of 2: hot XtraBackup of the SOURCE, streamed straight into the
+# replica's backup_dir (xtrabackup --stream=xbstream | ssh replica xbstream -x).
+#
+# Differs from the guide's plan (backup to disk on vm5, then synchronize via
+# the controller, then copy): the controller IS vm5 here, the backup files are
+# root-only, and streaming is XtraBackup's native way to seed a replica --
+# one pass, no intermediate copy on the source.
+#
+# Skipped when the replica is already replicating from the source and both
+# threads are running (so a rerun of full-repl doesn't reseed), unless
+# force_reseed=true.
+
+- name: Is the replica already replicating from the source?
+  shell: |
+    mysql -e "SHOW REPLICA STATUS\G" 2>/dev/null | grep -E "Source_Host|Replica_IO_Running:|Replica_SQL_Running:" || true
+  register: seed_state
+  changed_when: false
+  when: inventory_hostname == repl_replica_host
+  tags: [backup, seed]
+
+- name: Decide whether a (re)seed is needed
+  set_fact:
+    seed_needed: >-
+      {{ (force_reseed | default(false) | bool)
+         or ('Source_Host: ' ~ hostvars[repl_source_host].ansible_host) not in hostvars[repl_replica_host].seed_state.stdout
+         or 'Replica_IO_Running: Yes' not in hostvars[repl_replica_host].seed_state.stdout
+         or 'Replica_SQL_Running: Yes' not in hostvars[repl_replica_host].seed_state.stdout }}
+  tags: [backup, seed]
+
+- name: Show the seed decision
+  debug:
+    msg: "seed needed: {{ seed_needed }} (replica {{ repl_replica_host }} <- source {{ repl_source_host }}){{ ' [force_reseed]' if (force_reseed | default(false) | bool) else '' }}"
+  run_once: true
+  tags: [backup, seed]
+
+- name: Stream a hot XtraBackup of the source into the replica's backup_dir
+  shell: |
+    set -o pipefail
+    xtrabackup --defaults-extra-file=/root/.my.cnf --backup --stream=xbstream \
+      --target-dir={{ backup_dir }} --datadir={{ data_dir }} 2>/tmp/xtrabackup_backup.log \
+    | ssh -i /home/{{ ansible_user }}/.ssh/id_rsa -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+        {{ ansible_user }}@{{ hostvars[repl_replica_host].ansible_host }} \
+        "sudo rm -rf {{ backup_dir }} && sudo mkdir -p {{ backup_dir }} && sudo xbstream -x -C {{ backup_dir }}"
+    tail -3 /tmp/xtrabackup_backup.log
+  args:
+    executable: /bin/bash
+  register: xb_stream
+  when: inventory_hostname == repl_source_host and (seed_needed | bool)
+  changed_when: true
+  tags: [backup, seed]
+
+- name: Show the end of the XtraBackup log
+  debug:
+    msg: "{{ xb_stream.stdout_lines | default([]) }}"
+  when: inventory_hostname == repl_source_host and (seed_needed | bool)
+  tags: [backup, seed]

@@ -1,0 +1,19 @@
+---
+- name: "Install + configure MySQL 8.4 and XtraBackup on both hosts, replication user on the source"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: yes
+
+  tasks:
+    - name: Run install tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: install.yml
+    - name: Run configure tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: configure.yml
+    - name: Run replication_user tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: replication_user.yml

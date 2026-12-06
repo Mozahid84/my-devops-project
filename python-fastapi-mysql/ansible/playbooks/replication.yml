@@ -1,0 +1,11 @@
+---
+- name: "Start GTID auto-position replication source -> replica"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run replication tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: replication.yml

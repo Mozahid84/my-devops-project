@@ -1,0 +1,131 @@
+---
+# OS prep + MySQL Community Server 8.4 + Percona XtraBackup 8.4, then set the
+# root password once and store it in a root-only option file
+# (/root/.my.cnf) so no later task puts it on a command line.
+# Runs on both hosts; every step is idempotent.
+
+- name: Repoint EOL CentOS 8 repos at vault.centos.org
+  shell: |
+    changed=0
+    for f in /etc/yum.repos.d/CentOS-Linux-*.repo; do
+      if grep -q '^mirrorlist=' "$f"; then
+        sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
+               -e 's|^#\?baseurl=http://mirror.centos.org|baseurl=https://vault.centos.org|' "$f"
+        changed=1
+      fi
+    done
+    [ "$changed" = 1 ] && dnf -q clean all && echo CHANGED || true
+  register: centos_vault
+  changed_when: "'CHANGED' in centos_vault.stdout"
+  when: ansible_distribution == 'CentOS' and ansible_distribution_major_version == '8'
+  tags: [install, repo]
+
+# EL8's AppStream ships its own "mysql" module; while it's enabled, dnf's
+# modular filtering hides MySQL's mysql-community-* packages ("No match for
+# argument").
+- name: Disable the AppStream mysql module
+  shell: |
+    if dnf -q module list --enabled mysql 2>/dev/null | grep -q '^mysql'; then dnf -y -q module reset mysql; fi
+    if ! dnf -q module list --disabled mysql 2>/dev/null | grep -q '^mysql'; then dnf -y -q module disable mysql && echo CHANGED; fi
+    true
+  register: mysql_module
+  changed_when: "'CHANGED' in mysql_module.stdout"
+  tags: [install, repo]
+
+- name: Install the MySQL 8.4 LTS repository package
+  dnf:
+    name: "{{ mysql_repo_rpm_url }}"
+    state: present
+    disable_gpg_check: yes
+  tags: [install, repo]
+
+- name: Install the Percona repository package
+  dnf:
+    name: "{{ percona_repo_rpm_url }}"
+    state: present
+    disable_gpg_check: yes
+  tags: [install, repo]
+
+- name: Enable the Percona XtraBackup 8.4 LTS channel
+  shell: |
+    if [ ! -f /etc/yum.repos.d/percona-{{ percona_channel }}-release.repo ]; then
+      percona-release enable-only {{ percona_channel }} release >/dev/null && echo CHANGED
+    fi
+  register: percona_channel_out
+  changed_when: "'CHANGED' in percona_channel_out.stdout"
+  tags: [install, repo]
+
+- name: Install MySQL Community Server/client {{ mysql_version }}, XtraBackup, rsync
+  dnf:
+    name:
+      - "mysql-community-server-{{ mysql_version }}"
+      - "mysql-community-client-{{ mysql_version }}"
+      - "{{ percona_xtrabackup_package }}"
+      - rsync
+      - policycoreutils-python-utils
+    state: present
+  tags: [install, packages]
+
+- name: Enable and start mysqld (packaged default config for the first start)
+  systemd:
+    name: mysqld
+    enabled: yes
+    state: started
+  tags: [install, service]
+
+- name: Wait for MySQL to listen
+  wait_for:
+    port: "{{ mysql_port }}"
+    timeout: 120
+  tags: [install, service]
+
+- name: Check whether the root option file already exists
+  stat:
+    path: /root/.my.cnf
+  register: root_mycnf
+  tags: [install]
+
+# The RPM's first start writes a temporary root password to /var/log/mysqld.log
+# (the packaged log location -- before configure.yml moves the log).
+- name: Read the temporary root password (first install only)
+  shell: grep 'temporary password' /var/log/mysqld.log | tail -1 | sed 's/.*root@localhost: //'
+  register: temp_root_password
+  changed_when: false
+  no_log: true
+  when: not root_mycnf.stat.exists
+  tags: [install]
+
+- name: Set the real root password (first install only)
+  shell: |
+    mysql --connect-expired-password -u root -p"$TMP_PW" -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ mysql_root_password }}';"
+  environment:
+    TMP_PW: "{{ temp_root_password.stdout }}"
+  no_log: true
+  when: not root_mycnf.stat.exists
+  tags: [install]
+
+- name: Write the root-only client option file (mysql, mysqladmin, xtrabackup read [client])
+  copy:
+    dest: /root/.my.cnf
+    owner: root
+    group: root
+    mode: '0600'
+    content: |
+      [client]
+      user=root
+      password="{{ mysql_root_password }}"
+  no_log: true
+  tags: [install]
+
+- name: Verify MySQL and XtraBackup versions
+  shell: |
+    mysql -N -e "SELECT CONCAT('mysql=', VERSION())"
+    xtrabackup --version 2>&1 | grep -o 'xtrabackup version [^ ]*'
+  register: version_check
+  changed_when: false
+  tags: [install, verify]
+
+- name: Display versions
+  debug:
+    msg: "{{ inventory_hostname }}: {{ version_check.stdout_lines }}"
+  tags: [install, verify]

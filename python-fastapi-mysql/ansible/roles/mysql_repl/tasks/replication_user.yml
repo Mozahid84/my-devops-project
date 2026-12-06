@@ -1,0 +1,15 @@
+---
+# Replication account on the source (it replicates to the replica with the
+# seed backup, so after a role swap the new source already has it too).
+
+- name: Create the replication user (idempotent)
+  shell: |
+    before=$(mysql -N -e "SELECT COUNT(*) FROM mysql.user WHERE user='{{ mysql_repl_user }}' AND host='%'")
+    mysql -e "CREATE USER IF NOT EXISTS '{{ mysql_repl_user }}'@'%' IDENTIFIED BY '{{ mysql_repl_password }}';
+              GRANT REPLICATION SLAVE ON *.* TO '{{ mysql_repl_user }}'@'%';"
+    [ "$before" = "0" ] && echo CREATED || true
+  register: repl_user
+  changed_when: "'CREATED' in repl_user.stdout"
+  no_log: true
+  when: inventory_hostname == repl_source_host
+  tags: [replication_user]

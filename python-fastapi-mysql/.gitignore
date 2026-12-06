@@ -1,0 +1,10 @@
+.env
+logs/
+backups/
+venv/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+id_rsa*
+ansible/collections/

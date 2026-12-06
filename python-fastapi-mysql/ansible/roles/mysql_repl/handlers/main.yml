@@ -1,0 +1,7 @@
+---
+# MySQL replication role handlers
+
+- name: restart mysqld
+  systemd:
+    name: mysqld
+    state: restarted

@@ -1,0 +1,16 @@
+---
+# Full role in build order (playbooks normally include individual files).
+- name: Install
+  include_tasks: install.yml
+- name: Configure
+  include_tasks: configure.yml
+- name: Replication user
+  include_tasks: replication_user.yml
+- name: Seed -- backup (stream to the replica)
+  include_tasks: backup.yml
+- name: Seed -- restore on the replica
+  include_tasks: restore.yml
+- name: Replication
+  include_tasks: replication.yml
+- name: Validate
+  include_tasks: validate.yml

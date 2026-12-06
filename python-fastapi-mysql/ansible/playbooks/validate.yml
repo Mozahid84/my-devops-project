@@ -1,0 +1,11 @@
+---
+- name: "End-to-end replication check (marker row, GTID, lag, read-only)"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run validate tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: validate.yml

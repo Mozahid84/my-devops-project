@@ -1,0 +1,50 @@
+---
+# End-to-end check: write a row on the source, see it arrive on the replica,
+# and compare GTID sets, lag and read-only flags. Writes only to lab_schema.
+
+- name: Write a marker row on the source
+  shell: |
+    mysql -e "CREATE DATABASE IF NOT EXISTS {{ lab_schema }};
+      CREATE TABLE IF NOT EXISTS {{ lab_schema }}.repl_check (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY, note VARCHAR(100), src VARCHAR(64),
+        ts TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP(6));
+      INSERT INTO {{ lab_schema }}.repl_check (note, src) VALUES ('validate', @@hostname);"
+    mysql -N -e "SELECT MAX(id) FROM {{ lab_schema }}.repl_check"
+  register: marker
+  changed_when: true
+  when: inventory_hostname == repl_source_host
+  tags: [validate]
+
+- name: Wait for the marker row on the replica
+  shell: mysql -N -e "SELECT COUNT(*) FROM {{ lab_schema }}.repl_check WHERE id = {{ hostvars[repl_source_host].marker.stdout_lines[-1] }}"
+  register: marker_seen
+  retries: 12
+  delay: 5
+  until: marker_seen.stdout | trim == '1'
+  changed_when: false
+  when: inventory_hostname == repl_replica_host
+  tags: [validate]
+
+- name: Collect role, read-only flags, GTID set and lag
+  shell: |
+    mysql -N -e "SELECT CONCAT('server_id=', @@server_id, ' read_only=', @@read_only, ' super_read_only=', @@super_read_only, ' rows=', (SELECT COUNT(*) FROM {{ lab_schema }}.repl_check))"
+    mysql -N -e "SELECT CONCAT('gtid_executed=', REPLACE(@@gtid_executed, '\n', ''))"
+    mysql -e "SHOW REPLICA STATUS\G" | grep -E "^ *(Source_Host|Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Last_IO_Error|Last_SQL_Error):" || echo "  (not a replica)"
+  register: summary
+  changed_when: false
+  tags: [validate]
+
+- name: Display
+  debug:
+    msg: "{{ inventory_hostname }} ({{ 'SOURCE' if inventory_hostname == repl_source_host else 'REPLICA' }}): {{ summary.stdout_lines | map('trim') | list }}"
+  tags: [validate]
+
+- name: Assert the replica is healthy, read-only and in step
+  assert:
+    that:
+      - "'Replica_IO_Running: Yes' in summary.stdout"
+      - "'Replica_SQL_Running: Yes' in summary.stdout"
+      - "'super_read_only=1' in summary.stdout"
+    fail_msg: "Replica {{ inventory_hostname }} is not healthy/read-only -- see the output above."
+  when: inventory_hostname == repl_replica_host
+  tags: [validate]
