@@ -1,0 +1,108 @@
+---
+# Run the MySQL FastAPI controller as a systemd service on VM5 so it survives
+# reboots (same pattern as python-fastapi-mssql/ansible/playbooks/api_service.yml,
+# 2026-12-06): the API starts at boot instead of being started by hand.
+#
+# Run from the CLI on VM5 -- NOT through the API (it restarts the API process):
+#   cd ~/devops/my-devops-project/python-fastapi-mysql
+#   .venv/bin/ansible-playbook -i ansible/inventory/hosts.ini ansible/playbooks/api_service.yml
+#
+# ONE worker on purpose: task history and the 409 concurrency guard live in
+# process memory, so `--workers 4` (old run.sh "production" mode) gave four
+# separate histories and guards -- /status could contradict itself and two
+# workers could start conflicting playbooks.
+- name: FastAPI controller as a systemd service (mysql-api.service)
+  hosts: vm5
+  become: yes
+  gather_facts: no
+
+  vars:
+    api_user: devops
+    api_port: 8002
+    api_project_dir: /home/devops/devops/my-devops-project/python-fastapi-mysql
+
+  tasks:
+    # SELinux is ENFORCING on VM5/VM6 (as on VM1/VM2) (VM3/VM4 were made permissive by the
+    # Oracle prep). systemd (init_t) may not execute files labelled
+    # user_home_t, so the unit failed with status=203/EXEC and
+    # "avc: denied { execute } ... tcontext=...user_home_t" (2026-12-05).
+    # Label the venv's bin/ as bin_t (persistent rule + restorecon) instead
+    # of loosening SELinux.
+    - name: Ensure semanage is available
+      dnf:
+        name: policycoreutils-python-utils
+        state: present
+
+    - name: Check for the SELinux file-context rule for the venv bin/
+      shell: semanage fcontext -l | grep -qF '{{ api_project_dir }}/\.venv/bin(/.*)?'
+      register: venv_fcontext
+      changed_when: false
+      failed_when: false
+
+    - name: Add the rule (venv bin/ -> bin_t)
+      command: semanage fcontext -a -t bin_t '{{ api_project_dir }}/\.venv/bin(/.*)?'
+      when: venv_fcontext.rc != 0
+
+    - name: Apply the labels
+      command: restorecon -R {{ api_project_dir }}/.venv/bin
+      register: venv_restorecon
+      changed_when: venv_restorecon.stdout | length > 0
+
+    - name: Install the unit
+      copy:
+        dest: /etc/systemd/system/mysql-api.service
+        mode: '0644'
+        content: |
+          # Managed by Ansible (python-fastapi-mysql/ansible/playbooks/api_service.yml)
+          [Unit]
+          Description=MySQL replication FastAPI controller (uvicorn :{{ api_port }})
+          After=network-online.target mysqld.service
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          User={{ api_user }}
+          WorkingDirectory={{ api_project_dir }}
+          ExecStart={{ api_project_dir }}/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port {{ api_port }}
+          Restart=on-failure
+          RestartSec=5
+          # ansible-playbook runs are children of this process
+          TimeoutStopSec=120
+          KillMode=mixed
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Stop a hand-started uvicorn (it would hold the port)
+      shell: |
+        if ! systemctl is-active -q mysql-api.service; then
+          pkill -f "[u]vicorn app.main:app" && echo STOPPED || true
+        fi
+      register: manual_uvicorn
+      changed_when: "'STOPPED' in manual_uvicorn.stdout"
+
+    - name: Enable and start mysql-api.service
+      systemd:
+        name: mysql-api.service
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Open the API port in firewalld (Swagger from the Windows host)
+      ansible.posix.firewalld:
+        port: "{{ api_port }}/tcp"
+        permanent: yes
+        immediate: yes
+        state: enabled
+
+    - name: Wait for the API to answer
+      uri:
+        url: "http://127.0.0.1:{{ api_port }}/api/v1/health/check"
+      register: api_health
+      retries: 12
+      delay: 5
+      until: api_health.status == 200
+
+    - name: Show
+      debug:
+        msg: "mysql-api.service enabled + active; health {{ api_health.status }}"
