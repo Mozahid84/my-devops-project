@@ -15,6 +15,14 @@ Availability Group between them. There are two independent automation paths to t
    live-tested path (see `python-fastapi-mssql/CHANGELOG.md`) — Always On AG was verified end to end
    against the real VMs through this path, not the AWX one.
 
+Two more independent services follow the same FastAPI + embedded-Ansible shape,
+each with its controller on its own primary VM:
+`python-fastapi-oracle-dg/` (Oracle 19c Data Guard, VM3/VM4, API :8001) and
+`python-fastapi-mysql/` (MySQL 8.4 + XtraBackup GTID replication, VM5/VM6,
+API :8002). Their guides (`docs/guides/oracle-*`, `docs/guides/mysql-*`) hold a
+build journal, lessons learned and an open-items tracker; `SESSION_HANDOFF.md`
+is the entry point to all three labs.
+
 **Important:** `ansible-mssql-deploy/roles` and `ansible-mssql-deploy/playbooks` are a *separate,
 diverged copy* of `python-fastapi-mssql/ansible/roles` and `python-fastapi-mssql/ansible/playbooks`
 (diff them before assuming a fix in one applies to the other — `diff -rq` shows every task file

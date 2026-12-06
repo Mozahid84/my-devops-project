@@ -1,126 +1,157 @@
 # Building the MySQL 8.4 XtraBackup Replication FastAPI + Ansible Service From Scratch
 
-> A from-zero build plan for a new service, `python-fastapi-mysql/`, that
-> mirrors the shape of
+> `python-fastapi-mysql/`: FastAPI driving its own embedded Ansible tree,
+> the same shape as
 > [`mssql-fastapi-build-from-scratch.md`](mssql-fastapi-build-from-scratch.md)
-> and
-> [`oracle-fastapi-build-from-scratch.md`](oracle-fastapi-build-from-scratch.md):
-> FastAPI driving its own embedded Ansible tree, this time installing MySQL
-> Community Edition 8.4.10 on two fresh VMs, taking a hot Percona XtraBackup
-> snapshot of the primary, restoring it onto the replica, and starting
-> GTID-based replication between them. It follows the phases laid out in
-> [`mysql-8-4-10-xtrabackup-replication-design.md`](mysql-8-4-10-xtrabackup-replication-design.md).
+> and [`oracle-fastapi-build-from-scratch.md`](oracle-fastapi-build-from-scratch.md).
+> It installs MySQL Community Server **8.4.10** and Percona XtraBackup
+> **8.4.0-8** on two VMs, seeds the replica with a hot XtraBackup **streamed**
+> from the source, and runs GTID auto-position replication over TLS. It
+> follows [`mysql-8-4-10-xtrabackup-replication-design.md`](mysql-8-4-10-xtrabackup-replication-design.md).
 >
-> **This is a plan to review, not a record of a working build** — same
-> caveat as the Oracle guide. Nothing here has run against `devops_VM5`/
-> `devops_VM6` yet. The single most likely thing to need adjusting on the
-> first real run is exact package/repo naming (MySQL's Yum subrepo name for
-> 8.4, Percona's XtraBackup package name for 8.4 compatibility) — flagged
-> inline below, not glossed over.
+> **Status (2026-12-06): built and live-tested.** `POST /deploy/full-repl`
+> ran end to end on `devops_VM5`/`devops_VM6` in 3 minutes. Checked
+> independently afterwards:
+> - both servers on 8.4.10 with identical `gtid_executed`
+> - replica threads running over TLS with GTID auto-position, lag 0
+> - replica `super_read_only`
+> - SELinux enforcing with the correct labels
+>
+> A rerun is idempotent: the seed is skipped and `changed=0`. Every listing
+> in Parts 3–5 is the real code. The guide's first draft was written before
+> any run, and the live run corrected it in several places (see
+> [Changes from the original plan](#changes-from-the-original-plan)). The DR
+> guides (failover, sync-rebuild, rewind/teardown) are next.
 
 ## What you're building
 
 ```
-curl -> FastAPI (uvicorn) -> AnsibleRunner (subprocess) -> ansible-playbook -> vm5 + vm6
+curl -> FastAPI (uvicorn on VM5, :8002) -> AnsibleRunner -> ansible-playbook -> vm5 (local) + vm6 (SSH)
 ```
 
-One FastAPI process, running on the **existing** `devops_VM1` — reusing it
-as the Ansible controller, the same way the Oracle build does. Passwordless
-SSH from VM1 to both VM5 and VM6 is already in place, plus `devops` sudoers
-on both, so there's no controller-side SSH setup to do here either.
-`python-fastapi-mysql/` lives alongside `python-fastapi-mssql/` and
-`python-fastapi-oracle-dg/` in the same repo, on the same VM1 — a new,
-independent project directory that touches neither of them. It listens on
-port `8002` (MSSQL has `8000`, Oracle has `8001`) so all three can run at
-once on the same host.
+One FastAPI process on **`devops_VM5` itself**, the source. The code is
+pushed from the workstation to GitLab (mirrored to GitHub), cloned onto VM5,
+and run there as `mysql-api.service`. That's the Oracle pattern (controller
+on VM3): the MySQL lab needs only its own two VMs to be powered on. The
+original plan reused VM1. In the inventory `vm5` is
+`ansible_connection=local` and only `vm6` is reached over SSH. Port `8002`
+(MSSQL 8000, Oracle 8001).
 
 ## Prerequisites & lab topology
 
-| VM | Role | Hostname | IP |
-|---|---|---|---|
-| SQL/Ansible VM 1 | Ansible controller (reused) | `devops_VM1` | `192.168.70.129` |
-| MySQL VM 5 | Primary | `devops_VM5` | `192.168.70.133` |
-| MySQL VM 6 | Replica | `devops_VM6` | `192.168.70.134` |
+| VM | Role | Hostname | IP | Sizing |
+|---|---|---|---|---|
+| MySQL VM 5 | Ansible/FastAPI controller **and** replication source (primary) | `devops_VM5` | `192.168.70.133` | 2 vCPU, 3 GB RAM, 20 GB disk |
+| MySQL VM 6 | Replica | `devops_VM6` | `192.168.70.134` | 2 vCPU, 3 GB RAM, 20 GB disk |
 
-- VM1 needs nothing new beyond what the other two services already
-  required (Python 3.9+, `pip`) — the `mysql_repl` role never targets VM1.
-- VM5/VM6: already up, `devops` user configured with SSH key auth and
-  passwordless sudo from VM1 (per your setup) — Part 1 below just verifies
-  this rather than creating it from scratch.
-- Assume the same OS family as the rest of the lab (RHEL-compatible 8.x)
-  unless you tell the role otherwise — `prep`/`install` use `yum` and
-  `firewalld`/`systemd` accordingly.
-- **Minimum sizing**: MySQL itself is far lighter than Oracle — 2 GB RAM /
-  2 vCPU / 20 GB free disk is comfortable for a lab-sized dataset. No
-  swap/hugepage tuning needed the way the Oracle guide required.
-- **Package/repo naming is the one thing here that's genuinely uncertain**,
-  unlike AdventureWorks' public `get_url` or Oracle's manually-staged zip:
-  MySQL's Yum repository package enables version-specific "subrepos" (e.g.
-  `mysql84-lts-community`) that Oracle periodically restructures across
-  releases, and Percona names XtraBackup packages by MySQL compatibility
-  (`percona-xtrabackup-84` is this guide's best-effort guess for 8.4
-  compatibility — verify against `percona-release list` on the actual VM
-  before trusting it). Both are called out again inline where they matter.
+- **The VMs are full clones of an early, pre-Oracle VM3**: independent disks,
+  `parentCID=ffffffff`. A clone keeps the source's identity, so before
+  anything else (2026-12-06), on both VMs:
+  - regenerate the **`machine-id`**: `rm /etc/machine-id
+    /var/lib/dbus/machine-id; systemd-machine-id-setup`
+  - regenerate the **SSH host keys**: `rm /etc/ssh/ssh_host_*; ssh-keygen -A`
+  - reboot
 
----
-## Part 1 — Verify SSH access
+  All three VMs (VM3, VM5, VM6) had shared the same values.
+- **OS:** CentOS 8.5 (EOL). The repos need `vault.centos.org`; `install.yml`
+  does that.
+- **SELinux is enforcing** on VM5/VM6 and stays that way. The role labels
+  what it creates (log dir, restored datadir, the API's venv).
+- **Packages, as verified against the live repos on 2026-12-06:**
+  - **MySQL:** `https://repo.mysql.com/mysql84-community-release-el8-3.noarch.rpm`.
+    This repo package **enables MySQL 9.7 LTS by default**, so `install.yml`
+    enables exactly `mysql-8.4-lts-community` + `mysql-tools-8.4-lts-community`.
+    EL8's AppStream `mysql` module must be disabled too, or dnf hides the
+    community packages.
+  - **XtraBackup:** Percona `percona-release enable-only pxb-84-lts release` →
+    `percona-xtrabackup-84` (8.4.0-8). It works with server 8.4.10.
+  - The repo also had 8.4.9 and 8.4.11; the build pins `mysql_version: 8.4.10`.
+- **Credentials:** root is localhost-only and lives only in a root-only
+  `/root/.my.cnf`. A remote lab admin `dba@'192.168.70.%'` exists for GUI
+  tools. Passwords come from `.env` (`MYSQL_ROOT_PASSWORD`,
+  `MYSQL_REPL_PASSWORD`); they're never written in docs (the GitHub mirror is
+  public).
 
-Keys and sudo are already set up per-VM, passwordless from VM1 — this is
-purely a verification step, run **from VM1**:
+## Part 1 — SSH access (on VM5)
 
 ```bash
-ssh -i ~/.ssh/id_rsa devops@192.168.70.133 'hostname && sudo -n true && echo SUDO_OK'   # vm5
-ssh -i ~/.ssh/id_rsa devops@192.168.70.134 'hostname && sudo -n true && echo SUDO_OK'   # vm6
+[ -f ~/.ssh/id_rsa ] || ssh-keygen -q -t rsa -b 4096 -N '' -f ~/.ssh/id_rsa
+ssh-copy-id devops@192.168.70.134                    # vm6 (the seed stream runs ssh vm5 -> vm6)
+cat ~/.ssh/id_rsa.pub >> ~/.ssh/authorized_keys      # vm5 itself
+ssh -o BatchMode=yes devops@192.168.70.134 'hostname && sudo -n true && echo SUDO_OK'
 ```
-
-Both should print their hostname and `SUDO_OK`. Same as the Oracle guide's
-Part 1: VM1 is controller-only here, never a member of `mysql_servers`, so
-there's no "authorize the controller against itself" step to do.
 
 ## Part 2 — Project skeleton
 
-On VM1, alongside the existing `python-fastapi-mssql/` and
-`python-fastapi-oracle-dg/` directories:
+The project is in the repo. On VM5:
 
 ```bash
-mkdir -p python-fastapi-mysql/{app/routes,ansible/inventory,ansible/playbooks,ansible/roles/mysql_repl/{tasks,defaults,handlers,templates},tests,logs,backups}
-cd python-fastapi-mysql
+sudo dnf -y install git python39 python39-pip
+git clone https://github.com/Mozahid84/my-devops-project.git ~/devops/my-devops-project
+cd ~/devops/my-devops-project/python-fastapi-mysql
+mkdir -p logs backups
 ```
 
-No `software/` directory this time, unlike the Oracle build — MySQL
-Community Server and Percona XtraBackup both install from public Yum
-repositories, no manually-downloaded install media to stage. `templates/`
-is still needed, for `my.cnf`.
+```
+python-fastapi-mysql/
+├── ansible.cfg, .env.example, requirements.txt, pytest.ini
+├── ansible/requirements.yml          # ansible.posix (<2.0 for core 2.13)
+├── ansible/inventory/hosts.ini       # vm5 local, vm6 ssh; server_id per host
+├── ansible/playbooks/{site,backup,replication,validate,api_service}.yml
+├── ansible/roles/mysql_repl/{defaults,handlers,tasks,templates}
+├── app/                              # FastAPI (config, deployer, ansible_runner, routes/)
+└── tests/test_api.py
+```
 
 ---
+
 ## Part 3 — The Ansible role: `ansible/roles/mysql_repl/`
 
 ### `defaults/main.yml`
 
 ```yaml
 ---
-# Default variables for embedded MySQL replication role
+# Default variables for the embedded MySQL replication role.
+# Verified against the live repos on 2026-12-06 (the guide's 8.0-release +
+# subrepo-switch and "pxb-innovation-lts" guesses were wrong):
+#   repo.mysql.com: mysql84-community-release-el8-3 (enables 9.7 LTS by default!)
+#   repo.percona.com: percona-xtrabackup-84 (8.4.0-x) lives in the pxb-84-lts channel
 
 mysql_version: "8.4.10"
-mysql_repo_rpm_url: "https://dev.mysql.com/get/mysql80-community-release-el8-9.noarch.rpm"
-mysql_yum_subrepo_disable: "mysql80-community"
-mysql_yum_subrepo_enable: "mysql84-lts-community"
-
+mysql_repo_rpm_url: "https://repo.mysql.com/mysql84-community-release-el8-3.noarch.rpm"
+# ...but that package enables MySQL 9.7 LTS by default (found live): install.yml
+# enables exactly these repos and disables every other server/tools channel.
+mysql_yum_repos:
+  - mysql-8.4-lts-community
+  - mysql-tools-8.4-lts-community
 percona_repo_rpm_url: "https://repo.percona.com/yum/percona-release-latest.noarch.rpm"
+percona_channel: "pxb-84-lts"
 percona_xtrabackup_package: "percona-xtrabackup-84"
 
-mysql_root_password: "MySQLStr0ng!Passw0rd"
+mysql_root_password: "<MYSQL_ROOT_PASSWORD>"   # override via .env MYSQL_ROOT_PASSWORD (the API passes it)
 mysql_repl_user: "repl"
-mysql_repl_password: "ReplStr0ng!Passw0rd"
+mysql_repl_password: "<MYSQL_REPL_PASSWORD>"   # override via .env MYSQL_REPL_PASSWORD
+mysql_admin_user: "dba"                          # remote admin for MySQL Workbench etc. (root is localhost-only)
+mysql_admin_host: "192.168.70.%"                 # lab subnet only
+mysql_admin_password: "{{ mysql_root_password }}"
 
 mysql_port: 3306
 data_dir: "/var/lib/mysql"
 log_dir: "/var/log/mysql"
 backup_dir: "/backup/xtrabackup"
-local_backup_dir: "./backups/vm5_xtrabackup"
 
-innodb_buffer_pool_size: "512M"
-server_id: 1   # always overridden per-host by the inventory hostvar of the same name
+innodb_buffer_pool_size: "512M"   # 3 GB VMs
+server_id: 1                       # always overridden per host by the inventory
+
+# Which host is the replication source and which is the replica. Defaults
+# describe the original build (vm5 -> vm6); DR operations (switchover,
+# failover, sync-rebuild) override them instead of hardcoding host names --
+# the lesson from the Oracle standby build.
+repl_source_host: "vm5"
+repl_replica_host: "vm6"
+
+# Test schema written on the source and checked on the replica by validate.yml
+lab_schema: "labdb"
 ```
 
 `server_id` is deliberately given a throwaway default — every real run
@@ -135,6 +166,7 @@ path yet — see the Open Questions at the end).
 ### `templates/my.cnf.j2`
 
 ```ini
+# {{ ansible_managed | default('Managed by Ansible') }} -- mysql_repl role
 [mysqld]
 server-id = {{ server_id }}
 port = {{ mysql_port }}
@@ -142,17 +174,22 @@ datadir = {{ data_dir }}
 socket = /var/lib/mysql/mysql.sock
 log-error = {{ log_dir }}/mysqld.log
 pid-file = /var/run/mysqld/mysqld.pid
+report_host = {{ ansible_host }}
 
-# Binary logging + GTID -- required for XtraBackup's auto-position replica init
+# Binary logging + GTID -- required for XtraBackup seeding + auto-position replication
 log_bin = mysql-bin
+relay_log = relay-bin
 binlog_format = ROW
 gtid_mode = ON
 enforce_gtid_consistency = ON
 log_replica_updates = ON
+binlog_expire_logs_seconds = 604800
 
 innodb_buffer_pool_size = {{ innodb_buffer_pool_size }}
 
 bind-address = 0.0.0.0
+# read_only / super_read_only are set at runtime (SET PERSIST) by replication.yml,
+# so a promotion only has to flip them -- not edit this file.
 ```
 
 `log_replica_updates` is 8.4's current name for what used to be
@@ -170,179 +207,215 @@ into the config file.
 
 ```yaml
 ---
-# Install MySQL Community Server 8.4 + Percona XtraBackup, then bootstrap
-# the root password while the server is still using its packaged default
-# my.cnf (and therefore its default log location) -- configure.yml (next)
-# only runs after this, so it's safe for it to redirect logging without
-# racing this file's password-bootstrap step.
+# OS prep + MySQL Community Server 8.4 + Percona XtraBackup 8.4, then set the
+# root password once and store it in a root-only option file
+# (/root/.my.cnf) so no later task puts it on a command line.
+# Runs on both hosts; every step is idempotent.
 
-- name: Install yum-utils (needed for yum-config-manager)
-  yum:
-    name: yum-utils
-    state: present
-  tags:
-    - install
+- name: Repoint EOL CentOS 8 repos at vault.centos.org
+  shell: |
+    changed=0
+    for f in /etc/yum.repos.d/CentOS-Linux-*.repo; do
+      if grep -q '^mirrorlist=' "$f"; then
+        sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
+               -e 's|^#\?baseurl=http://mirror.centos.org|baseurl=https://vault.centos.org|' "$f"
+        changed=1
+      fi
+    done
+    [ "$changed" = 1 ] && dnf -q clean all && echo CHANGED || true
+  register: centos_vault
+  changed_when: "'CHANGED' in centos_vault.stdout"
+  when: ansible_distribution == 'CentOS' and ansible_distribution_major_version == '8'
+  tags: [install, repo]
 
-- name: Install the MySQL Yum repository package
-  yum:
+# EL8's AppStream ships its own "mysql" module; while it's enabled, dnf's
+# modular filtering hides MySQL's mysql-community-* packages ("No match for
+# argument").
+- name: Disable the AppStream mysql module
+  shell: |
+    if dnf -q module list --enabled mysql 2>/dev/null | grep -q '^mysql'; then dnf -y -q module reset mysql; fi
+    if ! dnf -q module list --disabled mysql 2>/dev/null | grep -q '^mysql'; then dnf -y -q module disable mysql && echo CHANGED; fi
+    true
+  register: mysql_module
+  changed_when: "'CHANGED' in mysql_module.stdout"
+  tags: [install, repo]
+
+- name: Install the MySQL 8.4 LTS repository package
+  dnf:
     name: "{{ mysql_repo_rpm_url }}"
     state: present
     disable_gpg_check: yes
-  tags:
-    - install
-    - repo
+  tags: [install, repo]
 
-- name: Switch the enabled MySQL subrepo from 8.0 to 8.4 LTS
-  command: "yum-config-manager --disable {{ mysql_yum_subrepo_disable }} --enable {{ mysql_yum_subrepo_enable }}"
-  changed_when: true
-  tags:
-    - install
-    - repo
+# The current repo package (mysql84-community-release-el8-3) enables MySQL
+# **9.7 LTS** by default and ships the 8.4 LTS repo with enabled=0, so
+# "mysql-community-server-8.4.10" was "No package ... available" on the first
+# live run (2026-12-06). Enable exactly the 8.4 server + tools repos and
+# disable every other MySQL server/tools channel, whatever the repo package's
+# default happens to be.
+- name: Enable only the MySQL 8.4 LTS server/tools repos
+  shell: |
+    changed=0
+    for r in $(grep -ho '^\[mysql[^]]*\]' /etc/yum.repos.d/mysql-community*.repo | tr -d '[]' \
+               | grep -v -E 'debuginfo|source|connectors'); do
+      want=0
+      for w in {{ mysql_yum_repos | join(' ') }}; do [ "$r" = "$w" ] && want=1; done
+      on=$(dnf -q repolist --enabled "$r" 2>/dev/null | grep -c "^$r " || true)
+      if [ "$want" = 1 ] && [ "$on" = 0 ]; then dnf config-manager -q --set-enabled "$r"; changed=1; fi
+      if [ "$want" = 0 ] && [ "$on" != 0 ]; then dnf config-manager -q --set-disabled "$r"; changed=1; fi
+    done
+    [ "$changed" = 1 ] && echo CHANGED || true
+    dnf -q repolist --enabled | grep -E '^mysql' | awk '{print $1}' | tr '\n' ' '
+  register: mysql_repos
+  changed_when: "'CHANGED' in mysql_repos.stdout"
+  tags: [install, repo]
 
 - name: Install the Percona repository package
-  yum:
+  dnf:
     name: "{{ percona_repo_rpm_url }}"
     state: present
     disable_gpg_check: yes
-  tags:
-    - install
-    - repo
+  tags: [install, repo]
 
-- name: Enable the Percona XtraBackup LTS tool repo
-  command: percona-release setup -y pxb-innovation-lts
-  changed_when: true
-  tags:
-    - install
-    - repo
+- name: Enable the Percona XtraBackup 8.4 LTS channel
+  shell: |
+    if [ ! -f /etc/yum.repos.d/percona-{{ percona_channel }}-release.repo ]; then
+      percona-release enable-only {{ percona_channel }} release >/dev/null && echo CHANGED
+    fi
+  register: percona_channel_out
+  changed_when: "'CHANGED' in percona_channel_out.stdout"
+  tags: [install, repo]
 
-- name: Install MySQL Community Server and client (pinned to mysql_version)
-  yum:
+- name: Install MySQL Community Server/client {{ mysql_version }}, XtraBackup, rsync
+  dnf:
     name:
       - "mysql-community-server-{{ mysql_version }}"
       - "mysql-community-client-{{ mysql_version }}"
+      - "{{ percona_xtrabackup_package }}"
+      - rsync
+      - policycoreutils-python-utils
     state: present
-  tags:
-    - install
-    - mysql
+  tags: [install, packages]
 
-- name: Install Percona XtraBackup
-  yum:
-    name: "{{ percona_xtrabackup_package }}"
-    state: present
-  tags:
-    - install
-    - xtrabackup
-
-- name: Enable and start mysqld with its packaged default config
+- name: Enable and start mysqld (packaged default config for the first start)
   systemd:
     name: mysqld
     enabled: yes
     state: started
-  tags:
-    - install
-    - service
+  tags: [install, service]
 
-- name: Wait for MySQL to start
+- name: Wait for MySQL to listen
   wait_for:
     port: "{{ mysql_port }}"
-    delay: 5
-    timeout: 60
-  tags:
-    - install
-    - service
+    timeout: 120
+  tags: [install, service]
 
-- name: Check whether root password bootstrap has already run
+- name: Check whether the root option file already exists
   stat:
-    path: /root/.mysql_bootstrapped
-  register: bootstrap_marker
-  tags:
-    - install
+    path: /root/.my.cnf
+  register: root_mycnf
+  tags: [install]
 
-- name: Extract the temporary root password from the default install log
+# The RPM's first start writes a temporary root password to /var/log/mysqld.log
+# (the packaged log location -- before configure.yml moves the log).
+- name: Read the temporary root password (first install only)
   shell: |
     grep 'temporary password' /var/log/mysqld.log | tail -1 | sed 's/.*root@localhost: //'
   register: temp_root_password
   changed_when: false
-  when: not bootstrap_marker.stat.exists
-  tags:
-    - install
+  no_log: true
+  when: not root_mycnf.stat.exists
+  tags: [install]
 
-- name: Set the real root password and relax the default password policy for lab use
+- name: Set the real root password (first install only)
   shell: |
-    mysql --connect-expired-password -u root -p'{{ temp_root_password.stdout }}' -e "
-    ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ mysql_root_password }}';
-    UNINSTALL COMPONENT 'file://component_validate_password';
-    "
-  when: not bootstrap_marker.stat.exists
-  changed_when: true
-  tags:
-    - install
+    mysql --connect-expired-password -u root -p"$TMP_PW" -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ mysql_root_password }}';"
+  environment:
+    TMP_PW: "{{ temp_root_password.stdout }}"
+  no_log: true
+  when: not root_mycnf.stat.exists
+  tags: [install]
 
-- name: Mark root password bootstrap complete
-  file:
-    path: /root/.mysql_bootstrapped
-    state: touch
+- name: Write the root-only client option file (mysql, mysqladmin, xtrabackup read [client])
+  copy:
+    dest: /root/.my.cnf
+    owner: root
+    group: root
     mode: '0600'
-  when: not bootstrap_marker.stat.exists
-  tags:
-    - install
+    content: |
+      [client]
+      user=root
+      password="{{ mysql_root_password }}"
+  no_log: true
+  tags: [install]
 
-- name: Verify MySQL is reachable with the real root password
+- name: Verify MySQL and XtraBackup versions
   shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "SELECT VERSION();"
+    mysql -N -e "SELECT CONCAT('mysql=', VERSION())"
+    xtrabackup --version 2>&1 | grep -o 'xtrabackup version [^ ]*'
   register: version_check
   changed_when: false
-  tags:
-    - install
-    - verify
+  tags: [install, verify]
 
-- name: Display MySQL version
+- name: Display versions
   debug:
-    var: version_check.stdout
-  tags:
-    - install
-    - verify
+    msg: "{{ inventory_hostname }}: {{ version_check.stdout_lines }}"
+  tags: [install, verify]
 ```
 
-`UNINSTALL COMPONENT 'file://component_validate_password'` is the same
-"keep it simple for a lab" call the Oracle guide made with SELinux —
-`validate_password` is genuinely useful in production, but its complexity
-rules would otherwise get in the way of a lab that's about replication
-mechanics, not password policy. `--connect-expired-password` is what lets
-the very first authenticated command be the `ALTER USER` itself — without
-it, MySQL refuses every other statement (including `UNINSTALL COMPONENT`)
-until the password is changed, so both have to happen in the same
-connection/statement batch.
+The root password is set once: the temporary password from the first
+start → `ALTER USER` with `--connect-expired-password` (the temporary password
+is passed through an environment variable, and the task is `no_log`). Then it's
+written to a **root-only `/root/.my.cnf`**. Every later task runs plain
+`mysql -e …`, and XtraBackup reads the same file (`--defaults-extra-file`), so
+the password never appears on a command line, in `ps`, or in Ansible output.
+The plan uninstalled `validate_password`. That isn't needed (the lab
+passwords satisfy the default policy), so the component stays.
 
 ### `tasks/configure.yml`
 
 ```yaml
 ---
-# Point MySQL at lab-managed directories/settings and open the firewall.
+# Lab config (server_id, GTID, binlog, log location) + firewall. Both hosts.
 
-- name: Create log directory
+- name: Create the log directory (mysqld writes it)
   file:
     path: "{{ log_dir }}"
     state: directory
     owner: mysql
     group: mysql
     mode: '0750'
-  tags:
-    - configure
-    - directories
+  tags: [configure, directories]
 
-- name: Create backup directory
+# XtraBackup runs as root and the seed stream recreates this directory as
+# root (0700); owning it mysql:mysql here made every rerun report "changed".
+- name: Create the backup directory (root-only, XtraBackup's workspace)
   file:
     path: "{{ backup_dir }}"
     state: directory
-    owner: mysql
-    group: mysql
-    mode: '0750'
-  tags:
-    - configure
-    - directories
+    owner: root
+    group: root
+    mode: '0700'
+  tags: [configure, directories]
 
-- name: Render lab replication config (separate file, doesn't touch the packaged /etc/my.cnf)
+# SELinux is ENFORCING on these VMs. The policy already maps
+# /var/log/mysql(/.*)? to mysqld_log_t, but a freshly created directory keeps
+# its parent's label until restorecon -- mysqld then can't open its error log.
+- name: Apply SELinux labels to the MySQL log directory
+  command: restorecon -R {{ log_dir }}
+  register: log_restorecon
+  changed_when: log_restorecon.stdout | length > 0
+  tags: [configure, selinux]
+
+- name: Make sure /etc/my.cnf includes /etc/my.cnf.d
+  lineinfile:
+    path: /etc/my.cnf
+    line: "!includedir /etc/my.cnf.d"
+    create: no
+  notify: restart mysqld
+  tags: [configure]
+
+- name: Render the lab replication config
   template:
     src: my.cnf.j2
     dest: /etc/my.cnf.d/lab-replication.cnf
@@ -350,33 +423,44 @@ connection/statement batch.
     group: root
     mode: '0644'
   notify: restart mysqld
-  tags:
-    - configure
+  tags: [configure]
 
-- name: Flush handlers to apply configuration changes
+- name: Apply configuration changes now
   meta: flush_handlers
-  tags:
-    - configure
+  tags: [configure]
+
+- name: Wait for MySQL after a restart
+  wait_for:
+    port: "{{ mysql_port }}"
+    timeout: 120
+  tags: [configure]
+
+- name: Confirm the running settings
+  shell: mysql -N -e "SELECT CONCAT('server_id=', @@server_id, ' gtid_mode=', @@gtid_mode, ' log_bin=', @@log_bin, ' uuid=', @@server_uuid)"
+  register: running_settings
+  changed_when: false
+  tags: [configure, verify]
+
+- name: Display running settings
+  debug:
+    msg: "{{ inventory_hostname }}: {{ running_settings.stdout }}"
+  tags: [configure, verify]
 
 - name: Check firewalld status
   command: systemctl is-active firewalld
   register: firewalld_status
   failed_when: false
   changed_when: false
-  tags:
-    - configure
-    - firewall
+  tags: [configure, firewall]
 
-- name: Open MySQL port in firewalld
+- name: Open the MySQL port in firewalld
   firewalld:
     port: "{{ mysql_port }}/tcp"
     permanent: yes
     immediate: yes
     state: enabled
   when: firewalld_status.stdout | trim == 'active'
-  tags:
-    - configure
-    - firewall
+  tags: [configure, firewall]
 ```
 
 `/etc/my.cnf.d/lab-replication.cnf` is a dedicated file rather than
@@ -385,102 +469,102 @@ packaging already includes `/etc/my.cnf.d/*.cnf` via `!includedir` in the
 base file, so this is the standard, upgrade-safe way to layer config on
 top rather than fighting the package for ownership of one file.
 
-### `tasks/replication_user.yml` (vm5 only)
+### `tasks/replication_user.yml` (source only)
 
 ```yaml
 ---
-# Create the replication account on the primary. MySQL's DDL supports
-# IF NOT EXISTS natively for CREATE USER, so this doesn't need the
-# check-then-branch shape the MSSQL/Oracle guides use for the same idea.
+# Replication account on the source (it replicates to the replica with the
+# seed backup, so after a role swap the new source already has it too).
 
-- name: Create the replication user and grant REPLICATION SLAVE
+- name: Create the replication user (idempotent)
   shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "
-    CREATE USER IF NOT EXISTS '{{ mysql_repl_user }}'@'%' IDENTIFIED BY '{{ mysql_repl_password }}';
-    GRANT REPLICATION SLAVE ON *.* TO '{{ mysql_repl_user }}'@'%';
-    FLUSH PRIVILEGES;
-    "
-  when: inventory_hostname == 'vm5'
-  changed_when: true
-  tags:
-    - replication_user
+    before=$(mysql -N -e "SELECT COUNT(*) FROM mysql.user WHERE user='{{ mysql_repl_user }}' AND host='%'")
+    mysql -e "CREATE USER IF NOT EXISTS '{{ mysql_repl_user }}'@'%' IDENTIFIED BY '{{ mysql_repl_password }}';
+              GRANT REPLICATION SLAVE ON *.* TO '{{ mysql_repl_user }}'@'%';"
+    [ "$before" = "0" ] && echo CREATED || true
+  register: repl_user
+  changed_when: "'CREATED' in repl_user.stdout"
+  no_log: true
+  when: inventory_hostname == repl_source_host
+  tags: [replication_user]
+
+# root is localhost-only. Remote GUI tools (MySQL Workbench on the Windows
+# host) log in as this lab admin, limited to the lab subnet. Created on the
+# source; it replicates to the replica like any other DDL.
+- name: Create the remote lab admin user for GUI tools (idempotent)
+  shell: |
+    before=$(mysql -N -e "SELECT COUNT(*) FROM mysql.user WHERE user='{{ mysql_admin_user }}' AND host='{{ mysql_admin_host }}'")
+    mysql -e "CREATE USER IF NOT EXISTS '{{ mysql_admin_user }}'@'{{ mysql_admin_host }}' IDENTIFIED BY '{{ mysql_admin_password }}';
+              GRANT ALL PRIVILEGES ON *.* TO '{{ mysql_admin_user }}'@'{{ mysql_admin_host }}' WITH GRANT OPTION;"
+    [ "$before" = "0" ] && echo CREATED || true
+  register: admin_user
+  changed_when: "'CREATED' in admin_user.stdout"
+  no_log: true
+  when: inventory_hostname == repl_source_host
+  tags: [replication_user, admin_user]
 ```
 
 ---
-### `tasks/backup.yml` (vm5 only)
+### `tasks/backup.yml` (source → replica stream)
 
 ```yaml
 ---
-# Take a hot XtraBackup snapshot of the primary and prepare it (apply redo
-# logs) so it's restorable. Runs on vm5 only.
+# Seed step 1 of 2: hot XtraBackup of the SOURCE, streamed straight into the
+# replica's backup_dir (xtrabackup --stream=xbstream | ssh replica xbstream -x).
+#
+# Differs from the guide's plan (backup to disk on vm5, then synchronize via
+# the controller, then copy): the controller IS vm5 here, the backup files are
+# root-only, and streaming is XtraBackup's native way to seed a replica --
+# one pass, no intermediate copy on the source.
+#
+# Skipped when the replica is already replicating from the source and both
+# threads are running (so a rerun of full-repl doesn't reseed), unless
+# force_reseed=true.
 
-- name: Reset the backup directory (safe to re-run)
-  file:
-    path: "{{ backup_dir }}"
-    state: "{{ item }}"
-    owner: mysql
-    group: mysql
-    mode: '0750'
-  loop:
-    - absent
-    - directory
-  when: inventory_hostname == 'vm5'
-  tags:
-    - backup
-
-- name: Take the XtraBackup snapshot
+- name: Is the replica already replicating from the source?
   shell: |
-    xtrabackup --backup --target-dir={{ backup_dir }} \
-      --user=root --password='{{ mysql_root_password }}' \
-      --datadir={{ data_dir }}
-  when: inventory_hostname == 'vm5'
-  changed_when: true
-  tags:
-    - backup
-
-- name: Prepare the backup (apply redo logs, make it consistent)
-  shell: |
-    xtrabackup --prepare --target-dir={{ backup_dir }}
-  when: inventory_hostname == 'vm5'
-  changed_when: true
-  tags:
-    - backup
-
-- name: Verify the backup's binlog/GTID position file exists
-  stat:
-    path: "{{ backup_dir }}/xtrabackup_binlog_info"
-  register: binlog_info_stat
-  when: inventory_hostname == 'vm5'
-  tags:
-    - backup
-    - verify
-
-- name: Assert the GTID position file was captured
-  assert:
-    that:
-      - binlog_info_stat.stat.exists
-    fail_msg: "xtrabackup_binlog_info not found in {{ backup_dir }} -- backup did not complete correctly."
-  when: inventory_hostname == 'vm5'
-  tags:
-    - backup
-    - verify
-
-- name: Display the captured binlog/GTID position
-  shell: "cat {{ backup_dir }}/xtrabackup_binlog_info"
-  register: binlog_info_display
-  when: inventory_hostname == 'vm5'
+    mysql -e "SHOW REPLICA STATUS\G" 2>/dev/null | grep -E "Source_Host|Replica_IO_Running:|Replica_SQL_Running:" || true
+  register: seed_state
   changed_when: false
-  tags:
-    - backup
-    - verify
+  when: inventory_hostname == repl_replica_host
+  tags: [backup, seed]
 
-- name: Show binlog info
+- name: Decide whether a (re)seed is needed
+  set_fact:
+    seed_needed: >-
+      {{ (force_reseed | default(false) | bool)
+         or ('Source_Host: ' ~ hostvars[repl_source_host].ansible_host) not in hostvars[repl_replica_host].seed_state.stdout
+         or 'Replica_IO_Running: Yes' not in hostvars[repl_replica_host].seed_state.stdout
+         or 'Replica_SQL_Running: Yes' not in hostvars[repl_replica_host].seed_state.stdout }}
+  tags: [backup, seed]
+
+- name: Show the seed decision
   debug:
-    msg: "{{ binlog_info_display.stdout }}"
-  when: inventory_hostname == 'vm5'
-  tags:
-    - backup
-    - verify
+    msg: "seed needed: {{ seed_needed }} (replica {{ repl_replica_host }} <- source {{ repl_source_host }}){{ ' [force_reseed]' if (force_reseed | default(false) | bool) else '' }}"
+  run_once: true
+  tags: [backup, seed]
+
+- name: Stream a hot XtraBackup of the source into the replica's backup_dir
+  shell: |
+    set -o pipefail
+    xtrabackup --defaults-extra-file=/root/.my.cnf --backup --stream=xbstream \
+      --target-dir={{ backup_dir }} --datadir={{ data_dir }} 2>/tmp/xtrabackup_backup.log \
+    | ssh -i /home/{{ ansible_user }}/.ssh/id_rsa -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+        {{ ansible_user }}@{{ hostvars[repl_replica_host].ansible_host }} \
+        "sudo rm -rf {{ backup_dir }} && sudo install -d -o root -g root -m 0700 {{ backup_dir }} && sudo xbstream -x -C {{ backup_dir }}"
+    tail -3 /tmp/xtrabackup_backup.log
+  args:
+    executable: /bin/bash
+  register: xb_stream
+  when: inventory_hostname == repl_source_host and (seed_needed | bool)
+  changed_when: true
+  tags: [backup, seed]
+
+- name: Show the end of the XtraBackup log
+  debug:
+    msg: "{{ xb_stream.stdout_lines | default([]) }}"
+  when: inventory_hostname == repl_source_host and (seed_needed | bool)
+  tags: [backup, seed]
 ```
 
 `xtrabackup_binlog_info` is the whole reason this build can use GTID
@@ -490,219 +574,206 @@ MASTER STATUS`-consistent at the moment the backup was taken directly into
 this file, as the last field of a single tab-separated line (binlog file,
 position, GTID set). `restore.yml` reads it straight off disk.
 
-### `tasks/restore.yml` (controller relay + vm6 only)
+### `tasks/restore.yml` (replica only)
 
-Same controller-relay shape as the MSSQL build's backup-stripe transfer and
-the Oracle build's password-file relay — `synchronize: mode: pull` off vm5,
-plain `copy` onto vm6, both delegated through the controller (VM1).
+The plan relayed the backup through the controller (`synchronize` pull from
+vm5, then `copy` to vm6). That doesn't fit: the controller **is** vm5, and the
+backup files are root-only. `backup.yml` now **streams** the hot backup
+straight into the replica: `xtrabackup --backup --stream=xbstream | ssh
+replica xbstream -x`. This file prepares and restores it there. Everything is
+gated on `seed_needed` (decided in `backup.yml`), so a healthy replica is
+never wiped by a rerun.
 
 ```yaml
 ---
-# Relay the prepared backup from vm5 to vm6 via the controller, restore it,
-# and set gtid_purged from the backup's captured GTID set.
+# Seed step 2 of 2, on the REPLICA: prepare the streamed backup, replace the
+# datadir with it, and set gtid_purged from the backup's GTID position.
+# Only runs when backup.yml decided a seed was needed.
 
-- name: Ensure local relay directory exists on controller
-  file:
-    path: "{{ local_backup_dir }}"
-    state: directory
-    mode: '0755'
-  delegate_to: localhost
-  become: false
-  when: inventory_hostname == "vm5"
-  tags:
-    - restore
-    - transfer
-
-- name: Fetch the prepared backup from vm5 to the controller
-  synchronize:
-    src: "{{ backup_dir }}/"
-    dest: "{{ local_backup_dir }}/"
-    mode: pull
-  when: inventory_hostname == "vm5"
-  tags:
-    - restore
-    - transfer
-
-- name: Copy the prepared backup to vm6
-  copy:
-    src: "{{ local_backup_dir }}/"
-    dest: "{{ backup_dir }}/"
-    owner: mysql
-    group: mysql
-    mode: '0640'
-  when: inventory_hostname == "vm6"
-  tags:
-    - restore
-    - transfer
-
-- name: Verify the backup arrived on vm6
+- name: Verify the streamed backup arrived
   stat:
     path: "{{ backup_dir }}/xtrabackup_binlog_info"
-  register: binlog_info_stat_vm6
-  when: inventory_hostname == "vm6"
-  tags:
-    - restore
-    - verify
+  register: binlog_info_stat
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
 
-- name: Assert the backup's GTID position file is present on vm6
+- name: Assert the backup's GTID position file is present
   assert:
-    that:
-      - binlog_info_stat_vm6.stat.exists
-    fail_msg: "xtrabackup_binlog_info not found in {{ backup_dir }} on vm6 -- transfer did not complete."
-  when: inventory_hostname == "vm6"
-  tags:
-    - restore
-    - verify
+    that: [binlog_info_stat.stat.exists]
+    fail_msg: "{{ backup_dir }}/xtrabackup_binlog_info missing on {{ inventory_hostname }} -- the stream did not complete."
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
 
-- name: Stop mysqld on vm6 before restoring
+- name: Prepare the backup (apply redo -- makes it consistent)
+  shell: xtrabackup --prepare --target-dir={{ backup_dir }} 2>&1 | tail -2
+  register: xb_prepare
+  failed_when: xb_prepare.rc != 0 or 'completed OK' not in xb_prepare.stdout
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  changed_when: true
+  tags: [restore, seed]
+
+- name: Stop mysqld on the replica
   systemd:
     name: mysqld
     state: stopped
-  when: inventory_hostname == "vm6"
-  tags:
-    - restore
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
 
-- name: Clear the existing (empty, default-initialized) datadir on vm6
-  file:
-    path: "{{ data_dir }}"
-    state: "{{ item }}"
-    owner: mysql
-    group: mysql
-    mode: '0750'
-  loop:
-    - absent
-    - directory
-  when: inventory_hostname == "vm6"
-  tags:
-    - restore
-
-- name: Restore the prepared backup into the datadir
-  shell: |
-    xtrabackup --copy-back --target-dir={{ backup_dir }} --datadir={{ data_dir }}
-  when: inventory_hostname == "vm6"
+- name: Empty the datadir (copy-back requires an empty target)
+  shell: find {{ data_dir }} -mindepth 1 -delete
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   changed_when: true
-  tags:
-    - restore
+  tags: [restore, seed]
 
-- name: Fix ownership of the restored datadir
-  file:
-    path: "{{ data_dir }}"
-    owner: mysql
-    group: mysql
-    recurse: yes
-  when: inventory_hostname == "vm6"
-  tags:
-    - restore
+- name: Copy the prepared backup into the datadir
+  shell: xtrabackup --copy-back --target-dir={{ backup_dir }} --datadir={{ data_dir }} 2>&1 | tail -1
+  register: xb_copyback
+  failed_when: xb_copyback.rc != 0 or 'completed OK' not in xb_copyback.stdout
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  changed_when: true
+  tags: [restore, seed]
 
-- name: Start mysqld on vm6 with the restored data
+# auto.cnf holds server_uuid; a replica must not share the source's UUID.
+# SELinux (enforcing): files written by xtrabackup as root don't get
+# mysqld_db_t on their own -- without restorecon mysqld can't read them.
+- name: Ownership, fresh server_uuid, SELinux labels
+  shell: |
+    rm -f {{ data_dir }}/auto.cnf
+    chown -R mysql:mysql {{ data_dir }}
+    chmod 0751 {{ data_dir }}
+    restorecon -R {{ data_dir }}
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  changed_when: true
+  tags: [restore, seed, selinux]
+
+- name: Start mysqld with the restored data
   systemd:
     name: mysqld
     state: started
-  when: inventory_hostname == "vm6"
-  tags:
-    - restore
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
 
-- name: Wait for MySQL to start on vm6
+- name: Wait for MySQL on the replica
   wait_for:
-    host: "{{ ansible_host }}"
     port: "{{ mysql_port }}"
-    delay: 5
-    timeout: 60
-  when: inventory_hostname == "vm6"
-  tags:
-    - restore
+    timeout: 120
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
 
-- name: Extract the GTID set captured at backup time (last field of xtrabackup_binlog_info)
-  shell: "awk '{print $NF}' {{ backup_dir }}/xtrabackup_binlog_info"
-  register: captured_gtid_set
-  when: inventory_hostname == "vm6"
-  changed_when: false
-  tags:
-    - restore
-
-- name: Set gtid_purged on vm6 to match the backup's known-good position
+# xtrabackup_binlog_info is "<file>\t<pos>\t<gtid set>"; a GTID set with
+# several source UUIDs continues on following lines. Join everything after
+# the position (the guide's awk '{print $NF}' only took the last fragment).
+- name: Read the GTID set captured at backup time
   shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "
-    RESET BINARY LOGS AND GTIDS;
-    SET GLOBAL gtid_purged = '{{ captured_gtid_set.stdout }}';
-    "
-  when: inventory_hostname == "vm6" and (captured_gtid_set.stdout | trim) != ''
+    awk -F'\t' 'NR==1{for(i=3;i<=NF;i++) printf "%s", $i; next} {printf "%s", $0} END{print ""}' \
+      {{ backup_dir }}/xtrabackup_binlog_info | tr -d ' '
+  register: captured_gtid_set
+  changed_when: false
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
+
+- name: Set gtid_purged to the backup's position
+  shell: |
+    mysql -e "RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged = '{{ captured_gtid_set.stdout | trim }}';"
+    mysql -N -e "SELECT CONCAT('gtid_executed=', @@gtid_executed, ' uuid=', @@server_uuid)"
+  register: gtid_set
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool) and (captured_gtid_set.stdout | trim) != ''
   changed_when: true
-  tags:
-    - restore
+  tags: [restore, seed]
+
+- name: Show the replica's GTID position
+  debug:
+    msg: "{{ gtid_set.stdout_lines | default(['no seed this run']) }}"
+  when: inventory_hostname == repl_replica_host
+  tags: [restore, seed]
 ```
 
-`RESET BINARY LOGS AND GTIDS` is 8.4's current name for the old `RESET
-MASTER` — same terminology overhaul as `log_replica_updates`. The
-`awk '{print $NF}'` extraction assumes `xtrabackup_binlog_info` is a single
-tab/space-separated line ending in the GTID set, which is the documented
-format with GTID mode on — worth confirming against the file's real
-contents on the first run, same "verify against real output" caveat as
-everywhere else uncertain in this series. Clearing the datadir before
-`--copy-back` matters because `mysqld --initialize` (which the package's
-first-start hook already ran during `install.yml`) leaves a small default
-data directory behind — `xtrabackup --copy-back` refuses to write into a
-non-empty datadir.
+`RESET BINARY LOGS AND GTIDS` is 8.4's name for the old `RESET MASTER`.
+The GTID set is read by joining every field after the binlog position,
+across lines. A set with several source UUIDs wraps onto further lines, which
+the plan's `awk '{print $NF}'` would have cut off. Two things the plan
+missed, both needed on these VMs:
+- **`rm auto.cnf`**: the replica must get its own `server_uuid`.
+- **`restorecon -R` on the datadir**: SELinux is enforcing, and files written
+  by XtraBackup as root don't get `mysqld_db_t`, so `mysqld` couldn't read
+  them.
 
-### `tasks/replication.yml` (vm6 only)
+### `tasks/replication.yml` (source + replica)
 
 ```yaml
 ---
-# Point vm6 at vm5 and start GTID auto-position replication. Runs on vm6 only.
+# Point the replica at the source (GTID auto-position), start it, and make the
+# replica read-only / the source writable. Idempotent: skips CHANGE
+# REPLICATION SOURCE when the replica already replicates from this source.
 
-- name: Configure the replication source (GTID auto-position -- no manual log file/position needed)
+- name: Make the source writable (SET PERSIST survives restarts)
   shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "
-    CHANGE REPLICATION SOURCE TO
-      SOURCE_HOST='{{ hostvars['vm5'].ansible_host }}',
-      SOURCE_PORT={{ mysql_port }},
-      SOURCE_USER='{{ mysql_repl_user }}',
-      SOURCE_PASSWORD='{{ mysql_repl_password }}',
-      SOURCE_AUTO_POSITION=1;
-    "
-  when: inventory_hostname == 'vm6'
+    if [ "$(mysql -N -e 'SELECT @@super_read_only + @@read_only')" != "0" ]; then
+      mysql -e "SET PERSIST super_read_only = OFF; SET PERSIST read_only = OFF;" && echo CHANGED
+    fi
+  register: source_rw
+  changed_when: "'CHANGED' in source_rw.stdout"
+  when: inventory_hostname == repl_source_host
+  tags: [replication]
+
+- name: Current replica state
+  shell: mysql -e "SHOW REPLICA STATUS\G" | grep -E "Source_Host|Replica_IO_Running:|Replica_SQL_Running:" || true
+  register: repl_before
+  changed_when: false
+  when: inventory_hostname == repl_replica_host
+  tags: [replication]
+
+# caching_sha2_password (8.4 default) refuses a non-TLS login without the
+# source's RSA key: SOURCE_SSL=1 uses the server's auto-generated certs,
+# GET_SOURCE_PUBLIC_KEY=1 covers the RSA-key exchange path as well.
+- name: Configure the replication source (GTID auto-position, TLS)
+  shell: |
+    mysql -e "STOP REPLICA;
+      CHANGE REPLICATION SOURCE TO
+        SOURCE_HOST='{{ hostvars[repl_source_host].ansible_host }}',
+        SOURCE_PORT={{ mysql_port }},
+        SOURCE_USER='{{ mysql_repl_user }}',
+        SOURCE_PASSWORD='{{ mysql_repl_password }}',
+        SOURCE_AUTO_POSITION=1,
+        SOURCE_SSL=1,
+        GET_SOURCE_PUBLIC_KEY=1,
+        SOURCE_CONNECT_RETRY=10,
+        SOURCE_RETRY_COUNT=8640;
+      START REPLICA;"
+  no_log: true
+  when: >-
+    inventory_hostname == repl_replica_host and (
+      ('Source_Host: ' ~ hostvars[repl_source_host].ansible_host) not in repl_before.stdout
+      or 'Replica_IO_Running: Yes' not in repl_before.stdout
+      or 'Replica_SQL_Running: Yes' not in repl_before.stdout)
   changed_when: true
-  tags:
-    - replication
+  tags: [replication]
 
-- name: Start replica threads
+- name: Make the replica read-only (super_read_only also blocks SUPER users)
   shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "START REPLICA;"
-  when: inventory_hostname == 'vm6'
-  changed_when: true
-  tags:
-    - replication
+    if [ "$(mysql -N -e 'SELECT @@super_read_only')" != "1" ]; then
+      mysql -e "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;" && echo CHANGED
+    fi
+  register: replica_ro
+  changed_when: "'CHANGED' in replica_ro.stdout"
+  when: inventory_hostname == repl_replica_host
+  tags: [replication]
 
-- name: Wait for replica threads to report healthy
-  shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "SHOW REPLICA STATUS\G" | grep -E "Replica_IO_Running|Replica_SQL_Running"
-  register: replica_status
-  retries: 12
+- name: Wait for both replica threads to run
+  shell: mysql -e "SHOW REPLICA STATUS\G"
+  register: repl_status
+  retries: 18
   delay: 5
-  until: "'Replica_IO_Running: Yes' in replica_status.stdout and 'Replica_SQL_Running: Yes' in replica_status.stdout"
+  until: "'Replica_IO_Running: Yes' in repl_status.stdout and 'Replica_SQL_Running: Yes' in repl_status.stdout"
   changed_when: false
-  when: inventory_hostname == 'vm6'
-  tags:
-    - replication
-    - verify
+  when: inventory_hostname == repl_replica_host
+  tags: [replication]
 
-- name: Display full replica status
-  shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "SHOW REPLICA STATUS\G"
-  register: replica_status_full
-  when: inventory_hostname == 'vm6'
-  changed_when: false
-  tags:
-    - replication
-    - verify
-
-- name: Show replica status
+- name: Show the key replica status fields
   debug:
-    msg: "{{ replica_status_full.stdout_lines }}"
-  when: inventory_hostname == 'vm6'
-  tags:
-    - replication
-    - verify
+    msg: "{{ repl_status.stdout_lines | map('trim') | select('search', '^(Source_Host|Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Last_IO_Error|Last_SQL_Error|Auto_Position|Source_SSL_Allowed|Retrieved_Gtid_Set|Executed_Gtid_Set):') | list }}"
+  when: inventory_hostname == repl_replica_host
+  tags: [replication]
 ```
 
 `SOURCE_AUTO_POSITION=1` is the payoff of the whole GTID + `gtid_purged`
@@ -710,41 +781,82 @@ setup above — with it, MySQL negotiates exactly where to resume replication
 from the GTID sets each side already knows about, no `SOURCE_LOG_FILE`/
 `SOURCE_LOG_POS` to compute by hand the way non-GTID replication would need.
 
+### `tasks/validate.yml`
+
+End-to-end check, run as the last `full-repl` step and by `POST /deploy/validate`.
+
+```yaml
+---
+# End-to-end check: write a row on the source, see it arrive on the replica,
+# and compare GTID sets, lag and read-only flags. Writes only to lab_schema.
+
+- name: Write a marker row on the source
+  shell: |
+    mysql -e "CREATE DATABASE IF NOT EXISTS {{ lab_schema }};
+      CREATE TABLE IF NOT EXISTS {{ lab_schema }}.repl_check (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY, note VARCHAR(100), src VARCHAR(64),
+        ts TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP(6));
+      INSERT INTO {{ lab_schema }}.repl_check (note, src) VALUES ('validate', @@hostname);"
+    mysql -N -e "SELECT MAX(id) FROM {{ lab_schema }}.repl_check"
+  register: marker
+  changed_when: true
+  when: inventory_hostname == repl_source_host
+  tags: [validate]
+
+- name: Wait for the marker row on the replica
+  shell: mysql -N -e "SELECT COUNT(*) FROM {{ lab_schema }}.repl_check WHERE id = {{ hostvars[repl_source_host].marker.stdout_lines[-1] }}"
+  register: marker_seen
+  retries: 12
+  delay: 5
+  until: marker_seen.stdout | trim == '1'
+  changed_when: false
+  when: inventory_hostname == repl_replica_host
+  tags: [validate]
+
+- name: Collect role, read-only flags, GTID set and lag
+  shell: |
+    mysql -N -e "SELECT CONCAT('server_id=', @@server_id, ' read_only=', @@read_only, ' super_read_only=', @@super_read_only, ' rows=', (SELECT COUNT(*) FROM {{ lab_schema }}.repl_check))"
+    mysql -N -e "SELECT CONCAT('gtid_executed=', REPLACE(@@gtid_executed, '\n', ''))"
+    mysql -e "SHOW REPLICA STATUS\G" | grep -E "^ *(Source_Host|Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Last_IO_Error|Last_SQL_Error):" || echo "  (not a replica)"
+  register: summary
+  changed_when: false
+  tags: [validate]
+
+- name: Display
+  debug:
+    msg: "{{ inventory_hostname }} ({{ 'SOURCE' if inventory_hostname == repl_source_host else 'REPLICA' }}): {{ summary.stdout_lines | map('trim') | list }}"
+  tags: [validate]
+
+- name: Assert the replica is healthy, read-only and in step
+  assert:
+    that:
+      - "'Replica_IO_Running: Yes' in summary.stdout"
+      - "'Replica_SQL_Running: Yes' in summary.stdout"
+      - "'super_read_only=1' in summary.stdout"
+    fail_msg: "Replica {{ inventory_hostname }} is not healthy/read-only -- see the output above."
+  when: inventory_hostname == repl_replica_host
+  tags: [validate]
+```
+
 ### `tasks/main.yml`
 
 ```yaml
 ---
-# Main task file for embedded mysql_repl role
-
-- name: Include install tasks
+# Full role in build order (playbooks normally include individual files).
+- name: Install
   include_tasks: install.yml
-  tags:
-    - always
-
-- name: Include configure tasks
+- name: Configure
   include_tasks: configure.yml
-  tags:
-    - always
-
-- name: Include replication user tasks
+- name: Replication user
   include_tasks: replication_user.yml
-  tags:
-    - always
-
-- name: Include backup tasks
+- name: Seed -- backup (stream to the replica)
   include_tasks: backup.yml
-  tags:
-    - always
-
-- name: Include restore tasks
+- name: Seed -- restore on the replica
   include_tasks: restore.yml
-  tags:
-    - always
-
-- name: Include replication tasks
+- name: Replication
   include_tasks: replication.yml
-  tags:
-    - always
+- name: Validate
+  include_tasks: validate.yml
 ```
 
 ### `handlers/main.yml`
@@ -765,14 +877,17 @@ from the GTID sets each side already knows about, no `SOURCE_LOG_FILE`/
 ### `ansible/inventory/hosts.ini`
 
 ```ini
+# Controller = VM5 itself (code cloned onto devops_VM5 and run from there),
+# so vm5 uses a local connection and only vm6 goes over SSH -- same layout as
+# the Oracle lab on VM3. server_id is a fixed per-host identity (never changes
+# with the role); repl_source_host / repl_replica_host decide the direction.
 [mysql_servers]
-vm5 ansible_host=192.168.70.133 vmware_name=devops_VM5 server_id=1 mysql_role=primary
-vm6 ansible_host=192.168.70.134 vmware_name=devops_VM6 server_id=2 mysql_role=replica
+vm5 ansible_host=192.168.70.133 vmware_name=devops_VM5 server_id=1 ansible_connection=local ansible_python_interpreter=/usr/libexec/platform-python
+vm6 ansible_host=192.168.70.134 vmware_name=devops_VM6 server_id=2 ansible_connection=ssh
 
 [mysql_servers:vars]
 ansible_user=devops
 ansible_ssh_private_key_file=/home/devops/.ssh/id_rsa
-ansible_connection=ssh
 ansible_port=22
 ```
 
@@ -785,57 +900,24 @@ requires.
 
 ```yaml
 ---
-- name: Deploy MySQL Community Server and the replication user
+- name: "Install + configure MySQL 8.4 and XtraBackup on both hosts, replication user on the source"
   hosts: mysql_servers
   become: yes
   gather_facts: yes
 
-  pre_tasks:
-    - name: Display deployment information
-      debug:
-        msg: |
-          Deploying MySQL {{ mysql_version }} to {{ inventory_hostname }}
-          Role: {{ mysql_role }}
-          IP Address: {{ ansible_host }}
-          OS: {{ ansible_os_family }}
-      tags:
-        - always
-
-    - name: Validate system requirements
-      assert:
-        that:
-          - ansible_os_family == "RedHat"
-          - ansible_distribution_major_version == "8"
-        fail_msg: "This role requires a RHEL-compatible 8.x host"
-      tags:
-        - always
-
   tasks:
-    - name: Run install, configure, and replication-user tasks
+    - name: Run install tasks
       include_role:
         name: mysql_repl
-        tasks_from: "{{ item }}"
-      loop:
-        - install.yml
-        - configure.yml
-        - replication_user.yml
-      tags:
-        - site
-
-  post_tasks:
-    - name: Create summary report
-      copy:
-        content: |
-          MySQL Deployment Report
-          ================================
-          Deployment Date: {{ ansible_date_time.iso8601 }}
-          Host: {{ inventory_hostname }}
-          Role: {{ mysql_role }}
-          MySQL Version: {{ mysql_version }}
-          Status: SUCCESS
-        dest: /tmp/mysql_deployment_{{ inventory_hostname }}.txt
-      tags:
-        - always
+        tasks_from: install.yml
+    - name: Run configure tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: configure.yml
+    - name: Run replication_user tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: replication_user.yml
 ```
 
 Runs on **both** hosts — `install.yml`/`configure.yml` apply to both;
@@ -847,77 +929,201 @@ and vm5 has a `repl` user granted `REPLICATION SLAVE`.
 
 ```yaml
 ---
-- name: Take an XtraBackup snapshot of the primary and restore it on the replica
+- name: "Seed the replica: stream a hot XtraBackup of the source and restore it (skipped if already replicating)"
   hosts: mysql_servers
   become: yes
-  gather_facts: yes
+  gather_facts: no
 
   tasks:
-    - name: Show backup/restore status
-      debug:
-        msg: "Processing {{ inventory_hostname }} for backup/restore"
-
     - name: Run backup tasks
       include_role:
         name: mysql_repl
         tasks_from: backup.yml
-      tags:
-        - backup
-
     - name: Run restore tasks
       include_role:
         name: mysql_repl
         tasks_from: restore.yml
-      tags:
-        - backup
 ```
 
-Deliberately **not** pre-filtered by host at the playbook level, unlike the
-MSSQL build's own `backup.yml`, which gates `include_role tasks_from:
-restore.yml` to `when: inventory_hostname == "vm2"` — combined with that
-file's internal `vm1`-gated controller-fetch step, that combination would
-leave the fetch unreachable in a real run. This playbook instead includes
-both task files unconditionally on the whole group and lets their own
-internal per-task `when: inventory_hostname == ...` guards do the actual
-host-scoping — which is how `backup.yml`/`restore.yml` above are written to
-be run, and the same pattern the Oracle guides use throughout.
+Both task files run on the whole group; their own `when:` guards
+(`repl_source_host` / `repl_replica_host`) do the host-scoping. No task
+hardcodes `vm5`/`vm6` (a test enforces it), so the DR guides can flip the
+direction by overriding two variables.
 
 ### `ansible/playbooks/replication.yml`
 
 ```yaml
 ---
-- name: Configure and start GTID replication from vm5 to vm6
+- name: "Start GTID auto-position replication source -> replica"
   hosts: mysql_servers
   become: yes
-  gather_facts: yes
-
-  pre_tasks:
-    - name: Verify MySQL connectivity on each host
-      shell: |
-        mysql -u root -p'{{ mysql_root_password }}' -e "SELECT 1;"
-      register: connectivity_check
-      retries: 10
-      delay: 5
-      until: connectivity_check.rc == 0
-      changed_when: false
-      tags:
-        - replication
+  gather_facts: no
 
   tasks:
-    - name: Configure replication
+    - name: Run replication tasks
       include_role:
         name: mysql_repl
         tasks_from: replication.yml
-      tags:
-        - replication
+```
+
+### `ansible/playbooks/validate.yml`
+
+```yaml
+---
+- name: "End-to-end replication check (marker row, GTID, lag, read-only)"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run validate tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: validate.yml
+```
+
+### `ansible/requirements.yml`
+
+`firewalld` is in `ansible.posix`; 2.x needs ansible-core ≥ 2.15, so it's capped.
+
+```yaml
+---
+collections:
+  # 2.x requires ansible-core >= 2.15; requirements.txt pins ansible-core 2.13 (python 3.9 on EL8)
+  - name: ansible.posix
+    version: ">=1.5.0,<2.0.0"
+```
+
+### `ansible/playbooks/api_service.yml`
+
+`mysql-api.service` on VM5. Run it from the CLI, never through the API, because it restarts the API. SELinux on VM5 is enforcing, so it labels the venv's `bin/` as `bin_t` (otherwise systemd fails with `203/EXEC`), and opens 8002 in firewalld.
+
+```yaml
+---
+# Run the MySQL FastAPI controller as a systemd service on VM5 so it survives
+# reboots (same pattern as python-fastapi-mssql/ansible/playbooks/api_service.yml,
+# 2026-12-06): the API starts at boot instead of being started by hand.
+#
+# Run from the CLI on VM5 -- NOT through the API (it restarts the API process):
+#   cd ~/devops/my-devops-project/python-fastapi-mysql
+#   .venv/bin/ansible-playbook -i ansible/inventory/hosts.ini ansible/playbooks/api_service.yml
+#
+# ONE worker on purpose: task history and the 409 concurrency guard live in
+# process memory, so `--workers 4` (old run.sh "production" mode) gave four
+# separate histories and guards -- /status could contradict itself and two
+# workers could start conflicting playbooks.
+- name: FastAPI controller as a systemd service (mysql-api.service)
+  hosts: vm5
+  become: yes
+  gather_facts: no
+
+  vars:
+    api_user: devops
+    api_port: 8002
+    api_project_dir: /home/devops/devops/my-devops-project/python-fastapi-mysql
+
+  tasks:
+    # SELinux is ENFORCING on VM5/VM6 (as on VM1/VM2) (VM3/VM4 were made permissive by the
+    # Oracle prep). systemd (init_t) may not execute files labelled
+    # user_home_t, so the unit failed with status=203/EXEC and
+    # "avc: denied { execute } ... tcontext=...user_home_t" (2026-12-05).
+    # Label the venv's bin/ as bin_t (persistent rule + restorecon) instead
+    # of loosening SELinux.
+    - name: Ensure semanage is available
+      dnf:
+        name: policycoreutils-python-utils
+        state: present
+
+    - name: Check for the SELinux file-context rule for the venv bin/
+      shell: semanage fcontext -l | grep -qF '{{ api_project_dir }}/\.venv/bin(/.*)?'
+      register: venv_fcontext
+      changed_when: false
+      failed_when: false
+
+    - name: Add the rule (venv bin/ -> bin_t)
+      command: semanage fcontext -a -t bin_t '{{ api_project_dir }}/\.venv/bin(/.*)?'
+      when: venv_fcontext.rc != 0
+
+    - name: Apply the labels
+      command: restorecon -R {{ api_project_dir }}/.venv/bin
+      register: venv_restorecon
+      changed_when: venv_restorecon.stdout | length > 0
+
+    - name: Install the unit
+      copy:
+        dest: /etc/systemd/system/mysql-api.service
+        mode: '0644'
+        content: |
+          # Managed by Ansible (python-fastapi-mysql/ansible/playbooks/api_service.yml)
+          [Unit]
+          Description=MySQL replication FastAPI controller (uvicorn :{{ api_port }})
+          After=network-online.target mysqld.service
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          User={{ api_user }}
+          WorkingDirectory={{ api_project_dir }}
+          ExecStart={{ api_project_dir }}/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port {{ api_port }}
+          Restart=on-failure
+          RestartSec=5
+          # ansible-playbook runs are children of this process
+          TimeoutStopSec=120
+          KillMode=mixed
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Stop a hand-started uvicorn (it would hold the port)
+      shell: |
+        if ! systemctl is-active -q mysql-api.service; then
+          pkill -f "[u]vicorn app.main:app" && echo STOPPED || true
+        fi
+      register: manual_uvicorn
+      changed_when: "'STOPPED' in manual_uvicorn.stdout"
+
+    - name: Enable and start mysql-api.service
+      systemd:
+        name: mysql-api.service
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Open the API port in firewalld (Swagger from the Windows host)
+      ansible.posix.firewalld:
+        port: "{{ api_port }}/tcp"
+        permanent: yes
+        immediate: yes
+        state: enabled
+
+    - name: Wait for the API to answer
+      uri:
+        url: "http://127.0.0.1:{{ api_port }}/api/v1/health/check"
+      register: api_health
+      retries: 12
+      delay: 5
+      until: api_health.status == 200
+
+    - name: Show
+      debug:
+        msg: "mysql-api.service enabled + active; health {{ api_health.status }}"
 ```
 
 ### `ansible.cfg` (in `python-fastapi-mysql/`, next to `app/`)
 
 ```ini
 [defaults]
+# Run ansible-playbook / uvicorn from python-fastapi-mysql/ so these resolve.
+inventory = ./ansible/inventory/hosts.ini
+roles_path = ./ansible/roles
+collections_path = ./ansible/collections:~/.ansible/collections
 log_path = ./logs/ansible.log
 host_key_checking = False
+interpreter_python = auto_silent
+timeout = 30
+
+[ssh_connection]
+pipelining = True
 ```
 
 Identical to the other two services' `ansible.cfg` — persists every run's
@@ -957,9 +1163,6 @@ httpx==0.25.2
 ```python
 """App package initialization"""
 ```
-```python
-"""Routes package initialization"""
-```
 
 ### `app/config.py`
 
@@ -971,7 +1174,7 @@ import os
 
 
 class Settings(BaseSettings):
-    """Application settings"""
+    """Application settings (override any of them in .env)."""
 
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=True)
 
@@ -981,8 +1184,8 @@ class Settings(BaseSettings):
     DEBUG: bool = os.getenv("DEBUG", "False").lower() == "true"
 
     # MySQL configuration
-    MYSQL_ROOT_PASSWORD: str = os.getenv("MYSQL_ROOT_PASSWORD", "MySQLStr0ng!Passw0rd")
-    MYSQL_REPL_PASSWORD: str = os.getenv("MYSQL_REPL_PASSWORD", "ReplStr0ng!Passw0rd")
+    MYSQL_ROOT_PASSWORD: str = os.getenv("MYSQL_ROOT_PASSWORD", "<MYSQL_ROOT_PASSWORD>")
+    MYSQL_REPL_PASSWORD: str = os.getenv("MYSQL_REPL_PASSWORD", "<MYSQL_REPL_PASSWORD>")
     MYSQL_VERSION: str = os.getenv("MYSQL_VERSION", "8.4.10")
     MYSQL_PORT: int = int(os.getenv("MYSQL_PORT", "3306"))
 
@@ -992,14 +1195,14 @@ class Settings(BaseSettings):
     VM5_USER: str = os.getenv("VM5_USER", "devops")
     VM6_USER: str = os.getenv("VM6_USER", "devops")
 
-    # SSH configuration
+    # SSH configuration (health.py checks these)
     SSH_PORT: int = int(os.getenv("SSH_PORT", "22"))
     SSH_KEY_PATH: str = os.getenv("SSH_KEY_PATH", "~/.ssh/id_rsa")
+    SSH_PASSWORD: str = os.getenv("SSH_PASSWORD", "")
     SSH_TIMEOUT: int = int(os.getenv("SSH_TIMEOUT", "30"))
 
-    # Backup relay
+    # Seeding
     BACKUP_DIR: str = os.getenv("BACKUP_DIR", "/backup/xtrabackup")
-    LOCAL_BACKUP_DIR: str = os.getenv("LOCAL_BACKUP_DIR", "./backups/vm5_xtrabackup")
 
     # Ansible configuration
     ANSIBLE_INVENTORY: str = os.getenv("ANSIBLE_INVENTORY", "./ansible/inventory/hosts.ini")
@@ -1013,17 +1216,17 @@ class Settings(BaseSettings):
     LOG_DIR: str = os.getenv("LOG_DIR", "./logs")
 
     # API
-    API_TIMEOUT: int = int(os.getenv("API_TIMEOUT", "1800"))  # 30 minutes -- MySQL builds fast
+    API_TIMEOUT: int = int(os.getenv("API_TIMEOUT", "1800"))  # 30 min per playbook
 
     @field_validator("DEBUG", mode="before")
     @classmethod
     def parse_debug(cls, value):
-        """Handle common non-boolean DEBUG values from host environments."""
         if isinstance(value, bool):
             return value
         if value is None:
             return False
         return str(value).lower() in {"1", "true", "yes", "on", "debug", "development"}
+
 
 settings = Settings()
 ```
@@ -1043,7 +1246,12 @@ for the full listing.
 ### `app/deployer.py`
 
 ```python
-"""Deployment orchestration wrapper for FastAPI."""
+"""Deployment orchestration for the MySQL 8.4 XtraBackup replication lab.
+
+Same skeleton as python-fastapi-oracle-dg (where these patterns were proven
+live): atomic 409 guard, non-zero playbook exit = failed task, stop-at-first-
+failure sequences carrying partial results, passwords masked by AnsibleRunner.
+"""
 
 from __future__ import annotations
 
@@ -1051,7 +1259,7 @@ import logging
 import threading
 import uuid
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from app.ansible_runner import AnsibleRunner
 from app.config import settings
@@ -1068,18 +1276,48 @@ class SequenceStepError(RuntimeError):
         self.results = results
 
 
+class TaskConflictError(RuntimeError):
+    """Raised by start_task when a host-mutating playbook is already queued/running."""
+
+
 class AnsibleMysqlDeployer:
-    """Deploy MySQL Community Server + XtraBackup replication using Ansible playbooks."""
+    """Deploy MySQL 8.4 + XtraBackup-seeded GTID replication using Ansible playbooks."""
+
+    # Everything except validate changes vm5/vm6. A Swagger double-click sends
+    # two requests ~1 s apart -- never run two mutating playbooks at once.
+    READ_ONLY_OPERATIONS = ("validate",)
+
+    # The full build. Every step is idempotent (packages present, config
+    # unchanged, seed skipped while the replica already replicates from the
+    # source), so rerunning it -- or running it after a teardown -- only
+    # (re)does what's missing.
+    FULL_REPL_STEPS = (
+        ("site", "site.yml"),                    # install + configure both, replication user on the source
+        ("backup_restore", "backup.yml"),        # stream XtraBackup source -> replica, prepare, restore, gtid_purged
+        ("replication", "replication.yml"),      # CHANGE REPLICATION SOURCE (GTID, TLS), START REPLICA, read-only replica
+        ("validate", "validate.yml"),            # marker row source -> replica, GTID/lag/read-only check
+    )
 
     def __init__(self) -> None:
         self.ansible = AnsibleRunner()
         self._history: List[Dict] = []
         self._lock = threading.Lock()
 
+    # ---------------- task bookkeeping ----------------
+
     def start_task(self, operation: str) -> str:
+        """Register a task; refuse (TaskConflictError) if it would overlap a mutating one.
+        Check and insert happen under one lock acquisition."""
         task_id = str(uuid.uuid4())
-        self._record(
-            {
+        with self._lock:
+            if operation not in self.READ_ONLY_OPERATIONS:
+                for task in self._history:
+                    if task["status"] in ("queued", "running") and task["operation"] not in self.READ_ONLY_OPERATIONS:
+                        raise TaskConflictError(
+                            f"'{task['operation']}' (task {task['task_id']}) is still {task['status']} -- "
+                            f"wait for it to finish (GET /api/v1/deploy/status) before starting '{operation}'."
+                        )
+            self._history.insert(0, {
                 "task_id": task_id,
                 "operation": operation,
                 "status": "queued",
@@ -1087,17 +1325,12 @@ class AnsibleMysqlDeployer:
                 "completed_at": None,
                 "results": None,
                 "error": None,
-            }
-        )
+            })
         return task_id
 
     def get_history(self) -> List[Dict]:
         with self._lock:
             return list(self._history)
-
-    def _record(self, record: Dict) -> None:
-        with self._lock:
-            self._history.insert(0, record)
 
     def _update(self, task_id: str, **changes) -> None:
         with self._lock:
@@ -1106,56 +1339,61 @@ class AnsibleMysqlDeployer:
 
     def _run_task(self, task_id: str, action) -> None:
         self._update(task_id, status="running")
+        operation = next((t["operation"] for t in self.get_history() if t["task_id"] == task_id), "?")
+        logger.info(f"Task {task_id} ({operation}) running")
         try:
             result = action()
-            self._update(
-                task_id,
-                status="success",
-                completed_at=datetime.now().isoformat(),
-                results=result,
-            )
+            # run_playbook() returns normally on a non-zero exit -- that's still a failure.
+            if isinstance(result, dict) and result.get("success") is False:
+                error = f"{result.get('playbook')} exited with rc={result.get('return_code')}"
+                fatal = [line for line in str(result.get("stdout", "")).splitlines() if "fatal:" in line or "FAILED!" in line]
+                if fatal:
+                    error += f": {fatal[-1][:500]}"
+                logger.error(f"Task {task_id} ({operation}) failed -- {error}")
+                self._update(task_id, status="failed", completed_at=datetime.now().isoformat(), error=error, results=result)
+                return
+            logger.info(f"Task {task_id} ({operation}) succeeded")
+            self._update(task_id, status="success", completed_at=datetime.now().isoformat(), results=result)
         except Exception as exc:
-            logger.exception("Deployment task failed")
-            self._update(
-                task_id,
-                status="failed",
-                completed_at=datetime.now().isoformat(),
-                error=str(exc),
-                results=getattr(exc, "results", None),
-            )
+            logger.exception(f"Deployment task {task_id} ({operation}) failed")
+            self._update(task_id, status="failed", completed_at=datetime.now().isoformat(),
+                         error=str(exc), results=getattr(exc, "results", None))
+
+    def _run_steps(self, steps, results: Dict[str, object], extra: Dict[str, object] | None = None) -> Dict[str, object]:
+        """Run playbooks in order, stopping at the first failure (SequenceStepError keeps partial results)."""
+        for key, playbook in steps:
+            results[key] = self.ansible.run_playbook(playbook, extra_vars={**self._build_extra_vars(), **(extra or {})})
+            if not results[key]["success"]:
+                raise SequenceStepError(f"{key} step failed; see results.{key} for details", results)
+        return results
+
+    # ---------------- build ----------------
 
     def deploy_site(self, task_id: str) -> None:
         self._run_task(task_id, lambda: self.ansible.run_playbook("site.yml", extra_vars=self._build_extra_vars()))
 
-    def deploy_backup_restore(self, task_id: str) -> None:
-        self._run_task(task_id, lambda: self.ansible.run_playbook("backup.yml", extra_vars=self._build_extra_vars()))
+    def deploy_backup_restore(self, task_id: str, force_reseed: bool = False) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook(
+            "backup.yml", extra_vars={**self._build_extra_vars(), "force_reseed": bool(force_reseed)}))
 
     def deploy_replication(self, task_id: str) -> None:
         self._run_task(task_id, lambda: self.ansible.run_playbook("replication.yml", extra_vars=self._build_extra_vars()))
+
+    def deploy_validate(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("validate.yml", extra_vars=self._build_extra_vars()))
 
     def deploy_full_repl(self, task_id: str) -> None:
         self._run_task(task_id, self._run_full_repl_sequence)
 
     def _run_full_repl_sequence(self) -> Dict[str, object]:
-        results: Dict[str, object] = {}
-        results["site"] = self.ansible.run_playbook("site.yml", extra_vars=self._build_extra_vars())
-        if not results["site"]["success"]:
-            raise SequenceStepError("site step failed; see results.site for details", results)
+        return self._run_steps(self.FULL_REPL_STEPS, {})
 
-        results["backup_restore"] = self.ansible.run_playbook("backup.yml", extra_vars=self._build_extra_vars())
-        if not results["backup_restore"]["success"]:
-            raise SequenceStepError("backup_restore step failed; see results.backup_restore for details", results)
-
-        results["replication"] = self.ansible.run_playbook("replication.yml", extra_vars=self._build_extra_vars())
-        if not results["replication"]["success"]:
-            raise SequenceStepError("replication step failed; see results.replication for details", results)
-
-        return results
+    # ---------------- info ----------------
 
     def get_hosts(self) -> Dict:
         return {
             "hosts": [
-                {"name": "vm5", "host": settings.VM5_HOST, "user": settings.VM5_USER, "port": settings.SSH_PORT, "role": "primary"},
+                {"name": "vm5", "host": settings.VM5_HOST, "user": settings.VM5_USER, "port": settings.SSH_PORT, "role": "primary (source)"},
                 {"name": "vm6", "host": settings.VM6_HOST, "user": settings.VM6_USER, "port": settings.SSH_PORT, "role": "replica"},
             ]
         }
@@ -1166,15 +1404,9 @@ class AnsibleMysqlDeployer:
         results = {}
         for hostname in [settings.VM5_HOST, settings.VM6_HOST]:
             try:
-                results[hostname] = {
-                    "address": socket.gethostbyname(hostname),
-                    "resolved": True,
-                }
+                results[hostname] = {"address": socket.gethostbyname(hostname), "resolved": True}
             except OSError as exc:
-                results[hostname] = {
-                    "resolved": False,
-                    "error": str(exc),
-                }
+                results[hostname] = {"resolved": False, "error": str(exc)}
         return results
 
     def ping_hosts(self) -> Dict:
@@ -1182,24 +1414,23 @@ class AnsibleMysqlDeployer:
 
         results = []
         for host in [settings.VM5_HOST, settings.VM6_HOST]:
-            try:
-                with socket.create_connection((host, settings.SSH_PORT), timeout=settings.SSH_TIMEOUT):
-                    results.append({"host": host, "status": "reachable"})
-            except Exception as exc:
-                results.append({"host": host, "status": "unreachable", "error": str(exc)})
-        return {
-            "status": "success" if all(r["status"] == "reachable" for r in results) else "failed",
-            "results": results,
-        }
+            for port, label in ((settings.SSH_PORT, "ssh"), (settings.MYSQL_PORT, "mysql")):
+                try:
+                    with socket.create_connection((host, port), timeout=5):
+                        results.append({"host": host, "port": port, "service": label, "status": "reachable"})
+                except Exception as exc:
+                    results.append({"host": host, "port": port, "service": label, "status": "unreachable", "error": str(exc)})
+        ssh_ok = all(r["status"] == "reachable" for r in results if r["service"] == "ssh")
+        return {"status": "success" if ssh_ok else "failed", "results": results}
 
     def _build_extra_vars(self) -> Dict[str, object]:
+        # *password* keys are masked in /status and /history by AnsibleRunner
         return {
             "mysql_root_password": settings.MYSQL_ROOT_PASSWORD,
             "mysql_repl_password": settings.MYSQL_REPL_PASSWORD,
             "mysql_version": settings.MYSQL_VERSION,
             "mysql_port": settings.MYSQL_PORT,
             "backup_dir": settings.BACKUP_DIR,
-            "local_backup_dir": settings.LOCAL_BACKUP_DIR,
         }
 ```
 
@@ -1212,21 +1443,39 @@ actually restored.
 ### `app/routes/deploy.py`
 
 ```python
-"""Deployment routes"""
-from fastapi import APIRouter, HTTPException, status, BackgroundTasks
+"""Deployment routes -- MySQL 8.4 + XtraBackup GTID replication (vm5 source, vm6 replica)."""
+from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 import logging
+
 from app.config import settings
-from app.deployer import AnsibleMysqlDeployer
+from app.deployer import AnsibleMysqlDeployer, TaskConflictError
 
-router = APIRouter()
 logger = logging.getLogger(__name__)
-
+router = APIRouter()
 deployer = AnsibleMysqlDeployer()
+
+
+def _start(operation: str, runner, *args, playbook: str, message: str, minutes: int, **body_extra):
+    """Register the task (409 if another mutating task is queued/running) and queue the runner."""
+    try:
+        task_id = deployer.start_task(operation)
+    except TaskConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    return task_id, {
+        "status": "initiated",
+        "task_id": task_id,
+        "message": message,
+        "engine": "ansible",
+        "playbook": playbook,
+        "estimated_duration_minutes": minutes,
+        "instructions": "Poll GET /api/v1/deploy/status or /history; live output: GET /api/v1/logs/latest?source=ansible",
+        **body_extra,
+    }
 
 
 @router.get("/status")
 async def get_deployment_status():
-    """Get current deployment status"""
+    """Latest task status."""
     history = deployer.get_history()
     latest = history[0] if history else None
     return {
@@ -1241,143 +1490,75 @@ async def get_deployment_status():
 
 @router.post("/install")
 async def deploy_install(background_tasks: BackgroundTasks):
-    """Install MySQL Community Server on both hosts and create the replication user.
-
-    Long-running (5-15 minutes). Returns immediately with a task ID.
-    """
-    logger.info("Received deployment request - Install MySQL (site.yml)")
-    try:
-        task_id = deployer.start_task("site")
-        background_tasks.add_task(deployer.deploy_site, task_id)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": "MySQL installation started",
-            "engine": "ansible",
-            "playbook": "site.yml",
-            "estimated_duration_minutes": 10,
-            "instructions": "Check /api/v1/deploy/status or /api/v1/deploy/history for progress",
-        }
-    except Exception as e:
-        logger.error(f"Error initiating deployment: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate deployment: {str(e)}")
+    """site.yml: install + configure MySQL 8.4 and XtraBackup on vm5 + vm6, replication user on the source."""
+    logger.info("Received deployment request - Install (site.yml)")
+    task_id, body = _start("site", None, playbook="site.yml", message="MySQL install/configure started", minutes=10)
+    background_tasks.add_task(deployer.deploy_site, task_id)
+    return body
 
 
 @router.post("/backup")
-async def deploy_backup(background_tasks: BackgroundTasks):
-    """Take an XtraBackup snapshot of vm5 and restore it onto vm6.
-
-    Prerequisites: /install must have completed successfully first.
-    """
-    logger.info("Received deployment request - Backup and restore")
-    try:
-        task_id = deployer.start_task("backup-restore")
-        background_tasks.add_task(deployer.deploy_backup_restore, task_id)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": "Backup and restore started",
-            "engine": "ansible",
-            "playbook": "backup.yml",
-            "operations": [
-                "xtrabackup --backup + --prepare on vm5",
-                "Relay the prepared backup to vm6 via the controller",
-                "xtrabackup --copy-back on vm6, set gtid_purged",
-            ],
-            "estimated_duration_minutes": 10,
-        }
-    except Exception as e:
-        logger.error(f"Error initiating backup: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate backup: {str(e)}")
+async def deploy_backup_restore(background_tasks: BackgroundTasks, force_reseed: bool = False):
+    """backup.yml: stream a hot XtraBackup of vm5 into vm6, prepare and restore it, set gtid_purged.
+    Skipped while vm6 already replicates from vm5, unless force_reseed=true."""
+    logger.info(f"Received deployment request - Backup/restore (force_reseed={force_reseed})")
+    task_id, body = _start("backup-restore", None, playbook="backup.yml",
+                           message="XtraBackup seed of the replica started", minutes=5, force_reseed=force_reseed)
+    background_tasks.add_task(deployer.deploy_backup_restore, task_id, force_reseed)
+    return body
 
 
 @router.post("/replication")
 async def deploy_replication(background_tasks: BackgroundTasks):
-    """Configure GTID auto-position replication from vm5 to vm6 and start it."""
-    logger.info("Received deployment request - Configure replication")
-    try:
-        task_id = deployer.start_task("replication")
-        background_tasks.add_task(deployer.deploy_replication, task_id)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": "Replication configuration started",
-            "engine": "ansible",
-            "playbook": "replication.yml",
-            "estimated_duration_minutes": 5,
-            "operations": [
-                "Verify MySQL connectivity",
-                "CHANGE REPLICATION SOURCE TO ... SOURCE_AUTO_POSITION=1",
-                "START REPLICA",
-                "Verify Replica_IO_Running / Replica_SQL_Running",
-            ],
-        }
-    except Exception as e:
-        logger.error(f"Error initiating replication configuration: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate replication configuration: {str(e)}")
+    """replication.yml: GTID auto-position replication vm5 -> vm6 (TLS), replica read-only."""
+    logger.info("Received deployment request - Replication")
+    task_id, body = _start("replication", None, playbook="replication.yml", message="Replication setup started", minutes=2)
+    background_tasks.add_task(deployer.deploy_replication, task_id)
+    return body
+
+
+@router.post("/validate")
+async def deploy_validate(background_tasks: BackgroundTasks):
+    """validate.yml: marker row on the source must appear on the replica; GTID, lag, read-only check."""
+    logger.info("Received deployment request - Validate")
+    task_id, body = _start("validate", None, playbook="validate.yml", message="Replication validation started", minutes=1)
+    background_tasks.add_task(deployer.deploy_validate, task_id)
+    return body
 
 
 @router.post("/full-repl")
 async def deploy_full_repl(background_tasks: BackgroundTasks):
-    """Run the whole build in sequence: install, backup/restore, configure replication."""
+    """The whole build in order (site, backup/restore, replication, validate). Idempotent:
+    steps already done are skipped, so it also resumes after a failure."""
     logger.info("Received deployment request - Full replication workflow")
-    try:
-        task_id = deployer.start_task("full-repl")
-        background_tasks.add_task(deployer.deploy_full_repl, task_id)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": "Full MySQL replication build started",
-            "engine": "ansible",
-            "playbooks": ["site.yml", "backup.yml", "replication.yml"],
-            "operations": [
-                "Install MySQL 8.4 + XtraBackup on vm5 and vm6, create replication user",
-                "Snapshot vm5 with XtraBackup, relay and restore onto vm6",
-                "Configure and start GTID replication from vm5 to vm6",
-            ],
-            "estimated_duration_minutes": 20,
-        }
-    except Exception as e:
-        logger.error(f"Error initiating full replication workflow: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate full replication workflow: {str(e)}")
+    task_id, body = _start("full-repl", None, playbook="site.yml, backup.yml, replication.yml, validate.yml",
+                           message="Full MySQL replication build started", minutes=20,
+                           playbooks=[p for _, p in deployer.FULL_REPL_STEPS])
+    background_tasks.add_task(deployer.deploy_full_repl, task_id)
+    return body
 
 
 @router.get("/history")
 async def get_deployment_history():
-    """Get deployment execution history"""
-    try:
-        history = deployer.get_history()
-        return {"total_executions": len(history), "executions": history}
-    except Exception as e:
-        logger.error(f"Error retrieving history: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to retrieve history: {str(e)}")
+    history = deployer.get_history()
+    return {"status": "success", "count": len(history), "executions": history}
 
 
 @router.get("/hosts")
 async def get_target_hosts():
-    """Get target host information"""
-    try:
-        inventory = deployer.get_hosts()
-        return {
-            "status": "success",
-            "inventory": inventory,
-            "dns": deployer.resolve_hosts(),
-            "ansible_inventory": settings.ANSIBLE_INVENTORY,
-            "ansible_playbooks": settings.ANSIBLE_PLAYBOOK_DIR,
-        }
-    except Exception as e:
-        logger.error(f"Error retrieving hosts: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to retrieve hosts: {str(e)}")
+    return {
+        "status": "success",
+        "inventory": deployer.get_hosts(),
+        "dns": deployer.resolve_hosts(),
+        "ansible_inventory": settings.ANSIBLE_INVENTORY,
+        "ansible_playbooks": settings.ANSIBLE_PLAYBOOK_DIR,
+    }
 
 
 @router.post("/ping")
-async def ping_hosts():
-    """Ping all target hosts to verify connectivity"""
-    try:
-        return deployer.ping_hosts()
-    except Exception as e:
-        logger.error(f"Error pinging hosts: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to ping hosts: {str(e)}")
+async def ping_target_hosts():
+    """TCP reachability of SSH (22) and MySQL (3306) on vm5/vm6."""
+    return deployer.ping_hosts()
 ```
 
 Four write endpoints — `install`, `backup`, `replication`, plus the
@@ -1398,7 +1579,7 @@ Ansible reachability — use `GET /api/v1/deploy/hosts` and
 
 ```python
 """
-MySQL Replication FastAPI Deployment Service
+MySQL 8.4 XtraBackup Replication FastAPI Deployment Service
 Main application entry point
 """
 
@@ -1426,7 +1607,7 @@ logger = logging.getLogger(__name__)
 # Create FastAPI app
 app = FastAPI(
     title="MySQL Replication Deployment API",
-    description="FastAPI service for MySQL 8.4 + XtraBackup replication automation using embedded Ansible playbooks",
+    description="FastAPI service for MySQL 8.4 + Percona XtraBackup GTID replication automation using embedded Ansible playbooks",
     version="1.0.0",
     docs_url="/api/docs",
     redoc_url="/api/redoc",
@@ -1479,17 +1660,17 @@ if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8002, log_level="info")
 ```
 
-Port `8002` — MSSQL owns `8000`, Oracle owns `8001`, so this defaults to
-the next one, all three able to run at once on VM1.
+Port `8002` (MSSQL 8000, Oracle 8001). In practice it runs as
+`mysql-api.service` on VM5 (`api_service.yml`).
 
-### `.env`
+### `.env.example` (copy to `.env`)
 
 ```bash
 DEBUG=False
 LOG_LEVEL=INFO
 
-MYSQL_ROOT_PASSWORD=MySQLStr0ng!Passw0rd
-MYSQL_REPL_PASSWORD=ReplStr0ng!Passw0rd
+MYSQL_ROOT_PASSWORD=<MYSQL_ROOT_PASSWORD>
+MYSQL_REPL_PASSWORD=<MYSQL_REPL_PASSWORD>
 MYSQL_VERSION=8.4.10
 MYSQL_PORT=3306
 
@@ -1509,7 +1690,6 @@ ANSIBLE_PRIVATE_KEY_FILE=/home/devops/.ssh/id_rsa
 ANSIBLE_VERBOSE=1
 
 BACKUP_DIR=/backup/xtrabackup
-LOCAL_BACKUP_DIR=./backups/vm5_xtrabackup
 
 API_TIMEOUT=1800
 ```
@@ -1518,140 +1698,174 @@ Change both passwords before any real use — `MYSQL_ROOT_PASSWORD` and
 `MYSQL_REPL_PASSWORD` are the two secrets this build creates.
 
 ---
-## Part 6 — Install and run
+## Part 6 — Install and run (on VM5)
 
 ```bash
-cd python-fastapi-mysql
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
-
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8002
-```
-
-Confirm it's up:
-```bash
-curl http://localhost:8002/api/v1/health/check
+cd ~/devops/my-devops-project/python-fastapi-mysql
+python3.9 -m venv .venv
+.venv/bin/pip install --upgrade pip && .venv/bin/pip install -r requirements.txt
+.venv/bin/ansible-galaxy collection install -r ansible/requirements.yml -p ./ansible/collections
+cp .env.example .env                       # set MYSQL_ROOT_PASSWORD / MYSQL_REPL_PASSWORD for anything beyond the lab
+.venv/bin/python -m pytest -q              # 10 passed
+.venv/bin/ansible all -m ping -o           # vm5 SUCCESS (local), vm6 SUCCESS (ssh)
+.venv/bin/ansible-playbook ansible/playbooks/api_service.yml   # mysql-api.service + firewalld 8002
+curl http://192.168.70.133:8002/api/v1/health/check
 ```
 
 ## Part 7 — Build it: the CLI way
 
-**1. Confirm both VMs are reachable:**
 ```bash
-curl -X POST http://localhost:8002/api/v1/deploy/ping
-curl http://localhost:8002/api/v1/deploy/hosts | jq
+B=http://192.168.70.133:8002/api/v1
+curl -X POST $B/deploy/ping            # ssh + mysql ports on both VMs
+curl -X POST $B/deploy/full-repl       # site -> backup (seed) -> replication -> validate  (~3 min first time)
+curl $B/deploy/status                  # poll; live output: GET $B/logs/latest?source=ansible
 ```
+Step by step: `POST /deploy/install`, `/backup` (`?force_reseed=true` to
+reseed a healthy replica), `/replication`, `/validate`. A second mutating
+call while one runs → **409**.
 
-**2. Run the whole build in one call** — installs MySQL on both hosts,
-snapshots vm5 with XtraBackup, restores onto vm6, and starts GTID
-replication:
+**Verify independently** (on vm6, as devops):
 ```bash
-curl -X POST http://localhost:8002/api/v1/deploy/full-repl
-tail -f logs/ansible.log
+sudo mysql -e "SHOW REPLICA STATUS\G" | grep -E "Replica_IO_Running:|Replica_SQL_Running:|Seconds_Behind_Source|Source_SSL_Allowed"
+sudo mysql -N -e "SELECT @@super_read_only, @@gtid_executed"     # compare gtid_executed with vm5
 ```
-
-**3. Or run it step by step:**
-```bash
-curl -X POST http://localhost:8002/api/v1/deploy/install       # site.yml: both VMs, repl user on vm5
-curl -X POST http://localhost:8002/api/v1/deploy/backup        # backup.yml: XtraBackup snapshot + restore
-curl -X POST http://localhost:8002/api/v1/deploy/replication   # replication.yml: CHANGE REPLICATION SOURCE + START REPLICA
-```
-
-**4. Check progress/result at any point:**
-```bash
-curl http://localhost:8002/api/v1/deploy/status | jq
-curl http://localhost:8002/api/v1/deploy/history | jq '.executions[0]'
-```
-
-**5. Verify independently** — don't just trust the playbook's own `debug`
-output:
-```bash
-# on vm6
-mysql -u root -p'<mysql_root_password>' -e "SHOW REPLICA STATUS\G" | grep -E "Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source"
-```
-Expect `Replica_IO_Running: Yes`, `Replica_SQL_Running: Yes`, and
-`Seconds_Behind_Source: 0`.
 
 ## Part 8 — Build it: the Swagger UI way
 
-1. Open `http://<vm1-ip>:8002/api/docs` in a browser (or
-   `http://localhost:8002/api/docs` if you're on VM1 itself).
-2. Expand **deployment → POST /api/v1/deploy/ping**, **Try it out**,
-   **Execute**. Confirm both hosts come back `"reachable"`.
-3. Expand **POST /api/v1/deploy/full-repl**, **Try it out**, **Execute**
-   with an empty body. The response shows `"status": "initiated"` and a
-   `task_id` immediately — the Ansible run continues in the background.
-4. Poll the same way as the other two services: **GET /api/v1/deploy/status**
-   or **/history**, **Execute** again periodically.
-5. **health** and **logs** are safe to click any time (all read-only `GET`s
-   except `POST /logs/clear`).
+`http://192.168.70.133:8002/api/docs` → **POST `/deploy/full-repl`** → Try
+it out → Execute → poll **GET `/deploy/status`**. `health` and `logs` are
+read-only.
 
 ## Part 9 — Rerun it
 
-**If both VMs are still bare**, rerunning is identical to Part 7/8:
-`POST /deploy/full-repl` again.
+`full-repl` is **idempotent** (verified 2026-12-06):
+- `site` reports `changed=0`.
+- **The seed is skipped** while the replica already replicates from the
+  source with both threads running (`seed needed: False`).
+- `CHANGE REPLICATION SOURCE` is skipped when already pointing at the source.
+- Only `validate` writes (its marker row).
 
-**If replication is already built and healthy**, calling `full-repl` again
-will **not** cleanly rebuild it: `backup.yml`'s restore step stops `mysqld`
-and wipes vm6's live datadir unconditionally — running it against an
-already-replicating pair destroys the replica's current (correct) data
-just to re-copy the same thing, and `replication.yml`'s
-`CHANGE REPLICATION SOURCE TO` while replica threads are already running
-will simply fail until they're stopped first. Unlike the Oracle build (whose
-`full-dg` turned out to be accidentally idempotent end to end), this one is
-much closer to the MSSQL build's `full-ag`: safe on a bare pair, destructive
-on a healthy one.
-
-Tearing down MySQL replication cleanly (stop replica threads, reset
-`gtid_purged`, drop the replication user, remove the datadir, uninstall the
-packages) is covered in
-[`mysql-rewind-and-teardown-implementation.md`](mysql-rewind-and-teardown-implementation.md),
-the same way the MSSQL and Oracle build guides were each followed by a
-dedicated teardown/rewind guide rather than including one inline. That doc
-adds `POST /deploy/teardown`, `/rewind`, and `/reset-baseline` — once
-they're in place, the clean-rerun sequence is:
-```bash
-curl -X POST http://localhost:8002/api/v1/deploy/reset-baseline   # wipe both VMs
-curl -X POST http://localhost:8002/api/v1/deploy/full-repl         # rebuild from bare
-```
+The rerun took 40 s instead of 180 s. The plan expected the opposite ("safe
+on a bare pair, destructive on a healthy one"); the seed gate fixed that. To
+deliberately rebuild the replica, use `POST /deploy/backup?force_reseed=true`.
+Teardown/rewind/reset-baseline:
+[`mysql-rewind-and-teardown-implementation.md`](mysql-rewind-and-teardown-implementation.md)
+(next to build).
 
 ---
 
-## Open questions to confirm before you run this
+## Changes from the original plan
 
-Because nothing here has been tested against VM5/VM6 yet, these are the
-places most likely to need a tweak once you do — roughly in order of how
-likely each is to actually bite:
+| Plan | Built / why |
+|---|---|
+| Controller on VM1 | **VM5** (local connection), like Oracle on VM3; `mysql-api.service` on :8002 |
+| `mysql80-community-release` + `yum-config-manager` subrepo switch | `mysql84-community-release-el8-3`, **but it enables 9.7 LTS by default**, so it enables exactly the 8.4 server/tools repos and disables the rest. Plus `dnf module disable mysql` (AppStream hides community packages otherwise) |
+| `percona-release setup pxb-innovation-lts` | `percona-release enable-only pxb-84-lts release`; `percona-xtrabackup-84` 8.4.0-8 works with 8.4.10 |
+| Root password on every command line | Root-only `/root/.my.cnf`; tasks `no_log`; XtraBackup reads the same file; API output masks `*password*` |
+| Uninstall `validate_password` | Kept (lab passwords satisfy the policy) |
+| Backup to disk on vm5 → `synchronize` to the controller → `copy` to vm6 | **Streamed** `xtrabackup --stream=xbstream \| ssh vm6 xbstream -x`: one pass, works with controller = source, root-only files |
+| Restore always wipes vm6 | **Seed gate**: skipped while vm6 replicates from vm5 (`force_reseed=true` overrides). This makes `full-repl` idempotent |
+| `awk '{print $NF}'` for the GTID set | Joins every field after the position (multi-line sets) |
+| — | `rm auto.cnf` (fresh `server_uuid`) and `restorecon -R` on the datadir (SELinux enforcing) |
+| `CHANGE REPLICATION SOURCE … SOURCE_AUTO_POSITION=1` | + `SOURCE_SSL=1, GET_SOURCE_PUBLIC_KEY=1` (caching_sha2_password needs TLS or the RSA key), retry settings; skipped when already configured |
+| Replica writable | `SET PERSIST read_only/super_read_only = ON` on the replica, OFF on the source (a promotion only flips them) |
+| `inventory_hostname == 'vm5'/'vm6'` throughout | `repl_source_host` / `repl_replica_host` (default vm5/vm6), so the DR guides can reverse the direction |
+| No end-to-end check | `validate.yml` / `POST /deploy/validate`: marker row source → replica, GTID/lag/read-only asserts |
+| No remote access for GUI tools | `dba@'192.168.70.%'` (created on the source, replicated) for MySQL Workbench; root stays localhost-only |
+| Hand-started uvicorn | `mysql-api.service` + SELinux `bin_t` for the venv + firewalld 8002 |
+| App layer from the plan | Ported from `python-fastapi-oracle-dg`: atomic 409 guard, failed status on rc≠0, masking, `logs/latest?source=ansible`, `ansible-playbook` found beside the venv's python |
 
-1. **Yum/Percona repo and package names.** `mysql84-lts-community` and
-   `percona-xtrabackup-84` are this guide's best-effort names for 8.4
-   compatibility — both are exactly the kind of thing Oracle/Percona
-   restructure across releases. Before trusting either, run
-   `yum repolist all | grep mysql` and `percona-release list` on the real
-   VM and adjust `defaults/main.yml` to match what's actually available.
-2. **Exact 8.4.10 availability.** If the Yum repo's current snapshot
-   doesn't have exactly `8.4.10` (patch releases roll forward), pinning
-   `mysql-community-server-{{ mysql_version }}` will fail outright rather
-   than silently installing something else — check
-   `yum list --showduplicates mysql-community-server` first, or relax the
-   pin to `mysql-community-server: state=latest` if exact-version pinning
-   isn't important to you.
-3. **`xtrabackup_binlog_info`'s exact format.** The `awk '{print $NF}'`
-   extraction in `restore.yml` assumes the documented tab-separated
-   `file, position, GTID-set` layout — confirm against the real file's
-   contents on the first run before trusting `gtid_purged` gets set
-   correctly.
-4. **OS package availability for `qpress`/compression.** This build doesn't
-   use XtraBackup's compression options (`--compress`) at all, so it
-   doesn't need `qpress` — if you want compressed backups for a bigger
-   dataset later, that's an additional package and an extra
-   `xtrabackup --decompress` step before `--prepare`, not covered here.
-5. **`validate_password` removal.** Uninstalling the component (Part 3,
-   `install.yml`) is a lab-convenience choice, not a technical requirement
-   — if you'd rather keep MySQL's default password policy, drop that line
-   and make sure `MYSQL_ROOT_PASSWORD`/`MYSQL_REPL_PASSWORD` satisfy it
-   before the `ALTER USER` step runs, or it'll fail on the very first
-   deploy.
+## Build journal
 
----
+### 2026-12-06
+
+| # | What | Result / evidence | Commit |
+|---|---|---|---|
+| 1 | Assessed VM5/VM6: full clones of an early VM3 (independent disks), hostnames/IPs/`/etc/hosts` correct, CentOS 8.5, 3 GB RAM, 20 GB disk, SELinux enforcing, no MySQL. **Same `machine-id` and SSH host keys as VM3** (and each other). Repos on the dead mirrorlist. Checked the live repos: MySQL 8.4.9/8.4.10/8.4.11 in the 8.4 LTS repo, XtraBackup `percona-xtrabackup-84` 8.4.0-8 in `pxb-84-lts`. | | n/a |
+| 2 | User decisions: controller on VM5, MySQL 8.4.10, RAM stays 3 GB. Regenerated machine-id + SSH host keys, vault repos, rebooted both. | ✅ unique ids | n/a |
+| 3 | Built `python-fastapi-mysql/` from this guide with the fixes above; 9 tests | | `96229d5` |
+| 4 | VM5 controller: git, python39, key → vm6 + itself, clone, venv, ansible.posix, `ansible all -m ping` OK; `mysql-api.service` (SELinux `bin_t`, firewalld 8002), Swagger reachable from Windows | ✅ | `00866ed` |
+| 5 | `full-repl` #1: **YAML parse error**: an unquoted `shell:` line containing `root@localhost: ` (`: ` = mapping). `--syntax-check` didn't catch it (it only loads statically included files). Fixed, plus a test that parses every Ansible YAML file. | ❌ → fixed | `8264d2f` |
+| 6 | `full-repl` #2: **"No package mysql-community-server-8.4.10 available"**: the 8.4 repo package enables **9.7 LTS** by default and ships the 8.4 repo disabled. Enable exactly the 8.4 server/tools repos. | ❌ → fixed | `89ee1bd` |
+| 7 | `full-repl` #3: **success in 180 s** (site 148 s, seed 13 s, replication 2 s, validate 1 s). Verified independently: 8.4.10 both, server_id 1/2 and different UUIDs, **identical `gtid_executed`**, IO/SQL Yes, lag 0, `Source_SSL_Allowed: Yes`, `Auto_Position: 1`, replica `super_read_only=1`, `mysqld` enabled, datadir `mysqld_db_t` | ✅ | n/a |
+| 8 | Rerun: 40 s, **seed skipped**; one leftover "changed" (backup dir owner flip-flop, mysql vs root) fixed → `site.yml` `changed=0` on both | ✅ idempotent | `f71f86f` |
+| 9 | `dba@'192.168.70.%'` for MySQL Workbench; tested from Windows: both servers over **TLS 1.3**, VM5 writable, VM6 read-only | ✅ | `3158368` |
+
+## Current state snapshot (2026-12-06)
+
+| Item | VM5 `devops_VM5` 192.168.70.133 | VM6 `devops_VM6` 192.168.70.134 |
+|---|---|---|
+| Role | controller + **source (primary)** | **replica** |
+| MySQL / XtraBackup | 8.4.10 / 8.4.0-8 | 8.4.10 / 8.4.0-8 |
+| server_id / read-only | 1 / `read_only=0` | 2 / `super_read_only=1` |
+| Replication | — | GTID auto-position from 192.168.70.133, TLS, lag 0 |
+| Services | `mysqld` enabled, `mysql-api.service` :8002 | `mysqld` enabled |
+| SELinux / firewall | enforcing / 3306, 8002 | enforcing / 3306 |
+| Config | `/etc/my.cnf.d/lab-replication.cnf`, root creds `/root/.my.cnf` (0600) | same |
+| Logs | `/var/log/mysql/mysqld.log`, `…/python-fastapi-mysql/logs/{ansible,app}.log`, `journalctl -u mysql-api` | `/var/log/mysql/mysqld.log` |
+
+## Lessons learned (MySQL-specific; the cross-lab ones are in the Oracle guide)
+
+- **Check a cloned VM's identity first.** A full clone keeps the
+  `machine-id` and SSH host keys. Regenerate them before the VM joins
+  anything.
+- **Repo packages change their defaults.** `mysql84-community-release-el8-3`
+  enables **9.7 LTS**, despite the name. Enable the exact repo IDs you want
+  and disable the rest, rather than trusting the default. Also disable
+  EL8's AppStream `mysql` module.
+- **XtraBackup 8.4.0-8 works with MySQL 8.4.10** (`completed OK` on backup,
+  prepare and copy-back). Pin MySQL anyway, so the server can't get ahead
+  of XtraBackup.
+- **Stream the seed** (`--stream=xbstream | ssh … xbstream -x`). It avoids
+  disk copies on the source and relaying through a controller, and it works
+  when the controller is the source.
+- **A restored datadir needs `restorecon` under SELinux**, and `auto.cnf`
+  removed for a unique `server_uuid`.
+- **8.4 replication needs TLS or the source's RSA key** for the default
+  `caching_sha2_password` (`SOURCE_SSL=1`, `GET_SOURCE_PUBLIC_KEY=1`).
+- **Gate destructive steps on observed state** (the seed gate). That's what
+  made `full-repl` idempotent, where the plan predicted it would be
+  destructive.
+- **`--syntax-check` doesn't parse `include_role`/`include_tasks` targets.**
+  A test that loads every YAML file catches what it misses (an unquoted
+  `: ` in a one-line `shell:`).
+- **Keep root off command lines:** a root-only `/root/.my.cnf` serves
+  `mysql`, `mysqladmin` and XtraBackup.
+- **Two tasks that both "own" a path must agree on owner and mode**, or every
+  rerun reports changed (the backup dir).
+
+## Open items / tracker
+
+| # | Item | Status |
+|---|---|---|
+| 1 | Switchover / failover endpoints (per `mysql-replication-failover-implementation.md`) | ☐ next |
+| 2 | Sync-rebuild (reseed a replica / rebuild an old primary with XtraBackup) per `mysql-replication-sync-rebuild-implementation.md` | ☐ |
+| 3 | Teardown / rewind / reset-baseline per `mysql-rewind-and-teardown-implementation.md` | ☐ |
+| 4 | MySQL Workbench connections on the Windows host (user installed Workbench) | ☐ add 2 connections (steps below) |
+| 5 | Optional: 4 GB RAM like the other VMs (user chose to keep 3 GB) | — |
+
+## MySQL Workbench (Windows host)
+
+The remote login is **`dba`** (password = `MYSQL_ROOT_PASSWORD` from `.env`),
+allowed from `192.168.70.%`, with TLS available.
+
+In MySQL Workbench → **MySQL Connections ⊕**:
+- **Connection Name** `VM5 source (192.168.70.133)`, Hostname
+  `192.168.70.133`, Port `3306`, Username `dba` → Store in Vault… (optional)
+  → Test Connection → OK.
+- The same for `VM6 replica (192.168.70.134)`.
+
+Server → **Server Status** shows the version and buffer pool. On VM6, run
+`SHOW REPLICA STATUS` in a query tab. VM6 is `super_read_only`, so writes
+there fail by design.
+
+## Logs to tail
+
+| Log | Host | Command (as devops) | What for |
+|---|---|---|---|
+| MySQL error log | VM5 / VM6 | `sudo tail -F /var/log/mysql/mysqld.log` | startup, replica I/O/SQL thread start/stop and errors, TLS |
+| Ansible run log | VM5 | `tail -F ~/devops/my-devops-project/python-fastapi-mysql/logs/ansible.log` | every playbook run (both hosts) |
+| API events | VM5 | `…/python-fastapi-mysql/logs/app.log`, `sudo journalctl -u mysql-api -f` | task running/succeeded/failed, HTTP access |
+| XtraBackup (last seed) | VM5 | `sudo cat /tmp/xtrabackup_backup.log` | backup side of the stream (`completed OK!`) |
+| First-install log | VM5 / VM6 | `sudo cat /var/log/mysqld.log` | the packaged log, holding the temporary root password line (before the log moved) |
+| OS / SELinux | VM5 / VM6 | `sudo tail -F /var/log/messages`, `sudo ausearch -m AVC -ts recent` | denials if a label is wrong |
