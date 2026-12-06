@@ -50,9 +50,14 @@
 # auto.cnf holds server_uuid; a replica must not share the source's UUID.
 # SELinux (enforcing): files written by xtrabackup as root don't get
 # mysqld_db_t on their own -- without restorecon mysqld can't read them.
-- name: Ownership, fresh server_uuid, SELinux labels
+# mysqld-auto.cnf (SET PERSIST values) lives in the datadir too, so the seed
+# copies the SOURCE's persisted settings -- including read_only=OFF. A reseed
+# from a source that had been promoted (SET PERSIST read_only=OFF) produced a
+# WRITABLE replica, i.e. two writable servers (found live 2026-12-06). Drop it;
+# the replica is fenced read-only right after it starts (below).
+- name: Ownership, fresh server_uuid, no inherited persisted settings, SELinux labels
   shell: |
-    rm -f {{ data_dir }}/auto.cnf
+    rm -f {{ data_dir }}/auto.cnf {{ data_dir }}/mysqld-auto.cnf
     chown -R mysql:mysql {{ data_dir }}
     chmod 0751 {{ data_dir }}
     restorecon -R {{ data_dir }}
@@ -92,6 +97,12 @@
     mysql -N -e "SELECT CONCAT('gtid_executed=', @@gtid_executed, ' uuid=', @@server_uuid)"
   register: gtid_set
   when: inventory_hostname == repl_replica_host and (seed_needed | bool) and (captured_gtid_set.stdout | trim) != ''
+  changed_when: true
+  tags: [restore, seed]
+
+- name: Fence the restored replica read-only right after the GTID position is set (before anything can write)
+  shell: mysql -e "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;"
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   changed_when: true
   tags: [restore, seed]
 

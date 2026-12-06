@@ -169,3 +169,13 @@ def test_replication_refuses_a_diverged_replica():
     text = Path("ansible/roles/mysql_repl/tasks/replication.yml").read_text()
     assert "GTID_SUBTRACT" in text and "Refuse to replicate into a diverged replica" in text
     assert text.index("GTID_SUBTRACT") < text.index("CHANGE REPLICATION SOURCE")
+
+
+def test_restore_does_not_inherit_the_sources_persisted_read_only_off():
+    """mysqld-auto.cnf (SET PERSIST) is in the datadir; a reseed from a promoted source copied
+    read_only=OFF onto the replica -> two writable servers. Removed + replica fenced after restore."""
+    from pathlib import Path
+
+    text = Path("ansible/roles/mysql_repl/tasks/restore.yml").read_text()
+    assert "mysqld-auto.cnf" in text
+    assert text.index("Set gtid_purged") < text.index("Fence the restored replica")
