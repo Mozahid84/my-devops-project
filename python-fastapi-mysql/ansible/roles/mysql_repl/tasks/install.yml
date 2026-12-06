@@ -88,7 +88,8 @@
 # The RPM's first start writes a temporary root password to /var/log/mysqld.log
 # (the packaged log location -- before configure.yml moves the log).
 - name: Read the temporary root password (first install only)
-  shell: grep 'temporary password' /var/log/mysqld.log | tail -1 | sed 's/.*root@localhost: //'
+  shell: |
+    grep 'temporary password' /var/log/mysqld.log | tail -1 | sed 's/.*root@localhost: //'
   register: temp_root_password
   changed_when: false
   no_log: true

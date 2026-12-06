@@ -99,3 +99,15 @@ def test_role_has_no_hardcoded_hosts_in_task_logic():
     for f in Path("ansible/roles/mysql_repl/tasks").glob("*.yml"):
         code = "\n".join(l for l in f.read_text().splitlines() if not l.lstrip().startswith("#"))
         assert "== 'vm5'" not in code and "== 'vm6'" not in code and "hostvars['vm5']" not in code, f.name
+
+
+def test_every_ansible_yaml_file_parses():
+    """--syntax-check only loads statically included files; include_role/include_tasks
+    targets are parsed at runtime. Parse them all here (an unquoted ': ' broke install.yml)."""
+    import glob
+    import yaml
+
+    files = glob.glob("ansible/**/*.yml", recursive=True)
+    assert files
+    for f in files:
+        yaml.safe_load(open(f, encoding="utf-8"))
