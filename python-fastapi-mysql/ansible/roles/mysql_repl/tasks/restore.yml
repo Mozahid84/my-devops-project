@@ -10,6 +10,19 @@
   when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   tags: [restore, seed]
 
+# Only restore a backup the SOURCE streamed successfully in THIS run. Without
+# this, a skipped/failed stream left the previous seed in backup_dir and the
+# replica was silently rolled back to it (found live 2026-12-06, test T8).
+- name: Refuse to restore a backup that was not streamed in this run
+  assert:
+    that:
+      - hostvars[repl_source_host].xb_stream is defined
+      - hostvars[repl_source_host].xb_stream is not skipped
+      - hostvars[repl_source_host].xb_stream is succeeded
+    fail_msg: "No successful XtraBackup stream from {{ repl_source_host }} in this run -- refusing to restore whatever is left in {{ backup_dir }}."
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
+  tags: [restore, seed]
+
 - name: Assert the backup's GTID position file is present
   assert:
     that:
@@ -104,6 +117,13 @@
   shell: mysql -e "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;"
   when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   changed_when: true
+  tags: [restore, seed]
+
+# Emptied, not removed: configure.yml owns the directory (stays changed=0).
+- name: Empty the consumed backup (no stale seed can be restored later)
+  shell: find {{ backup_dir }} -mindepth 1 -delete
+  changed_when: true
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   tags: [restore, seed]
 
 - name: Show the replica's GTID position

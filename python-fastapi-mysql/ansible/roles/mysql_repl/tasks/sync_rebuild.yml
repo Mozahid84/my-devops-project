@@ -142,36 +142,48 @@
   run_once: true
   tags: [sync_rebuild]
 
-# ---- A / B: no data movement; on failure escalate to C ---------------------
-- name: Path A/B (reconnect without copying data)
-  block:
-    - name: Path A -- restart the replica threads
-      shell: mysql -e "START REPLICA;"
-      when: inventory_hostname == rebuild_target and rb_path.startswith('A')
-      changed_when: true
+# ---- A / B: no data movement; if it doesn't come up, escalate to C --------
+# Deliberately not a block with a rescue section: under the linear strategy a
+# host running rescue tasks and a host that finished the block are not kept
+# in step -- the source evaluated the escalation BEFORE the target had set it,
+# skipped the stream, and the target restored a STALE backup (found live
+# 2026-12-06, test T8). Instead the attempt is non-fatal and one probe of the
+# target decides, with all hosts in lockstep.
+- name: Path A -- restart the replica threads
+  shell: mysql -e "START REPLICA;"
+  when: inventory_hostname == rebuild_target and rb_path.startswith('A')
+  changed_when: true
+  tags: [sync_rebuild]
 
-    - name: Path A/B -- (re)point at the source, read-only, wait for both threads
-      include_tasks: replication.yml
-      vars:
-        repl_source_host: "{{ rb_source }}"
-        repl_replica_host: "{{ rebuild_target }}"
-      when: rb_path[0] in ['A', 'B']
-  rescue:
-    - name: Reconnect failed -- escalate to a reseed
-      set_fact:
-        rb_escalated: true
+- name: Path A/B -- (re)point at the source, read-only, wait for both threads (non-fatal)
+  include_tasks: replication.yml
+  vars:
+    repl_source_host: "{{ rb_source }}"
+    repl_replica_host: "{{ rebuild_target }}"
+    repl_wait_strict: false
+  when: rb_path[0] in ['A', 'B']
+  tags: [sync_rebuild]
+
+- name: Did path A/B work? (probe the target)
+  shell: mysql -e "SHOW REPLICA STATUS\G" | grep -E "Source_Host|Replica_IO_Running:|Replica_SQL_Running:|Last_IO_Error:|Last_SQL_Error:" || true
+  register: rb_after
+  changed_when: false
+  when: inventory_hostname == rebuild_target and rb_path[0] in ['A', 'B']
   tags: [sync_rebuild]
 
 - name: Final decision (C, or escalated from A/B)
   set_fact:
     rb_reseed: >-
+      {%- set a = hostvars[rebuild_target].rb_after.stdout | default('') -%}
       {{ rb_path.startswith('C')
-         or (ansible_play_hosts_all | map('extract', hostvars) | selectattr('rb_escalated', 'defined') | list | length > 0) }}
+         or (rb_path[0] in ['A', 'B']
+             and not (('Source_Host: ' ~ hostvars[rb_source].ansible_host) in a
+                      and 'Replica_IO_Running: Yes' in a and 'Replica_SQL_Running: Yes' in a)) }}
   tags: [sync_rebuild]
 
 - name: Show escalation
   debug:
-    msg: "Path {{ rb_path[0] }} failed at run time -> ESCALATING to C (XtraBackup reseed {{ rb_source }} -> {{ rebuild_target }})"
+    msg: "Path {{ rb_path[0] }} failed at run time ({{ hostvars[rebuild_target].rb_after.stdout_lines | default([]) | map('trim') | select('search', 'Error: .') | list | join(' ') | truncate(200) }}) -> ESCALATING to C (XtraBackup reseed {{ rb_source }} -> {{ rebuild_target }})"
   when: rb_reseed | bool and not rb_path.startswith('C')
   run_once: true
   tags: [sync_rebuild]

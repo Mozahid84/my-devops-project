@@ -199,6 +199,24 @@ def test_sync_rebuild_covers_every_path():
 
     text = Path("ansible/roles/mysql_repl/tasks/sync_rebuild.yml").read_text()
     for needle in ("NONE: already in sync", "A: pointed at the source", "B: not replicating", "errant GTIDs",
-                   "purged binlogs", "SQL thread error", "will not start", "rb_escalated", "include_tasks: backup.yml"):
+                   "purged binlogs", "SQL thread error", "will not start", "rb_after", "repl_wait_strict: false", "include_tasks: backup.yml"):
         assert needle in text, needle
     assert "topology.yml" not in text.split("---", 1)[1].split("- name:", 1)[1]
+
+
+def test_sync_rebuild_escalation_is_lockstep_not_rescue():
+    """A rescue section let the source decide 'no reseed' before the target escalated (live T8)."""
+    from pathlib import Path
+
+    text = Path("ansible/roles/mysql_repl/tasks/sync_rebuild.yml").read_text()
+    assert "rescue:" not in text
+    assert "repl_wait_strict" in Path("ansible/roles/mysql_repl/tasks/replication.yml").read_text()
+
+
+def test_restore_refuses_a_stale_backup_and_consumes_it():
+    from pathlib import Path
+
+    text = Path("ansible/roles/mysql_repl/tasks/restore.yml").read_text()
+    assert "hostvars[repl_source_host].xb_stream is succeeded" in text
+    assert text.index("Refuse to restore a backup") < text.index("Prepare the backup")
+    assert "Empty the consumed backup" in text

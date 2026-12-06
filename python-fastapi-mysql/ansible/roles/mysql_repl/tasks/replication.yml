@@ -89,6 +89,9 @@
   delay: 5
   until: "'Replica_IO_Running: Yes' in repl_status.stdout and 'Replica_SQL_Running: Yes' in repl_status.stdout"
   changed_when: false
+  # sync_rebuild.yml sets repl_wait_strict=false and decides itself (escalation to a reseed):
+  # a failed host there must not drop out of the play.
+  ignore_errors: "{{ not (repl_wait_strict | default(true) | bool) }}"
   when: inventory_hostname == repl_replica_host
   tags: [replication]
 
