@@ -1,16 +1,24 @@
 ---
 # Lab config (server_id, GTID, binlog, log location) + firewall. Both hosts.
 
-- name: Create the log and backup directories
+- name: Create the log directory (mysqld writes it)
   file:
-    path: "{{ item }}"
+    path: "{{ log_dir }}"
     state: directory
     owner: mysql
     group: mysql
     mode: '0750'
-  loop:
-    - "{{ log_dir }}"
-    - "{{ backup_dir }}"
+  tags: [configure, directories]
+
+# XtraBackup runs as root and the seed stream recreates this directory as
+# root (0700); owning it mysql:mysql here made every rerun report "changed".
+- name: Create the backup directory (root-only, XtraBackup's workspace)
+  file:
+    path: "{{ backup_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
   tags: [configure, directories]
 
 # SELinux is ENFORCING on these VMs. The policy already maps

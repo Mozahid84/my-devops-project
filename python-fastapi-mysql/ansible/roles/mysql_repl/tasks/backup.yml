@@ -41,7 +41,7 @@
       --target-dir={{ backup_dir }} --datadir={{ data_dir }} 2>/tmp/xtrabackup_backup.log \
     | ssh -i /home/{{ ansible_user }}/.ssh/id_rsa -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
         {{ ansible_user }}@{{ hostvars[repl_replica_host].ansible_host }} \
-        "sudo rm -rf {{ backup_dir }} && sudo mkdir -p {{ backup_dir }} && sudo xbstream -x -C {{ backup_dir }}"
+        "sudo rm -rf {{ backup_dir }} && sudo install -d -o root -g root -m 0700 {{ backup_dir }} && sudo xbstream -x -C {{ backup_dir }}"
     tail -3 /tmp/xtrabackup_backup.log
   args:
     executable: /bin/bash
