@@ -1,0 +1,228 @@
+---
+# DR sync / standby rebuild for ONE host (--limit <target>), escalating from
+# the cheapest fix to the most thorough one:
+#   NONE  member healthy and applying            -> nothing to do
+#   A     broker member, redo apply stalled or
+#         instance down                           -> (re)mount + APPLY-ON
+#   B     old primary after a forced failover    -> REINSTATE (reinstate.yml, flashback)
+#   C     A/B impossible or failed, files lost,
+#         or force_rebuild=true                   -> wipe THIS host's database
+#                                                    (teardown.yml) and RMAN-duplicate
+#                                                    it again from the current primary
+# A failed A or B falls through to C automatically (block/rescue).
+# The partner (the live primary) is never modified, only the broker metadata
+# about this member. Unlike /rewind, this never deletes the primary.
+#
+# The decision is based on the PRIMARY's broker view of this member, not on
+# this host's own v$database: an old, failed-over primary still believes it's
+# PRIMARY until it's reinstated.
+
+- name: Compute db_unique_names for this host and its partner
+  set_fact:
+    my_db_unique_name: "{{ (oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+    other_db_unique_name: "{{ (oracle_role == 'primary') | ternary(standby_db_unique_name, primary_db_unique_name) }}"
+    sr_reason: ""
+  tags: [sync_rebuild]
+
+- name: Read this host's instance state, role and redo apply
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT 'STATE=' || status FROM v$instance;
+    SELECT 'ROLE=' || database_role || '/' || open_mode FROM v$database;
+    SELECT 'MRP=' || COUNT(*) FROM v$managed_standby WHERE process LIKE 'MRP%';
+    EXIT;
+    EOF
+  environment: &oracle_env
+    ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
+    ORACLE_SID: "{{ oracle_sid }}"
+  register: sr_local
+  changed_when: false
+  failed_when: false
+  tags: [sync_rebuild]
+
+- name: Probe the partner (must be the open primary to sync from)
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    timeout 30 {{ oracle_home }}/bin/sqlplus -s -L sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT 'PARTNER=' || database_role || '/' || open_mode FROM v$database;
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: sr_partner
+  changed_when: false
+  failed_when: false
+  tags: [sync_rebuild]
+
+- name: Refuse if there is no open primary to sync from
+  fail:
+    msg: >-
+      Refusing sync-rebuild of {{ my_db_unique_name }}: its partner {{ other_db_unique_name }} is not an
+      open primary ({{ (sr_partner.stdout | trim) or 'unreachable' }}). If THIS host is the real primary,
+      there's nothing to rebuild here -- rebuild the other host instead (or /switchover / /failover first).
+  when: sr_partner.stdout is not search('PARTNER=PRIMARY/READ WRITE')
+  tags: [sync_rebuild]
+
+- name: Ask the primary's broker about this member
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }}
+    "SHOW DATABASE {{ my_db_unique_name }}"
+  environment: *oracle_env
+  register: sr_member
+  changed_when: false
+  failed_when: false
+  tags: [sync_rebuild]
+
+- name: Decide the path
+  set_fact:
+    sr_path: >-
+      {{ 'C' if (force_rebuild | default(false) | bool) else ('B' if (sr_member.stdout is search('ORA-16661|[Rr]einstate')) else ('NONE' if (sr_member.stdout is search('Database Status:\s+SUCCESS') and ('ROLE=PHYSICAL STANDBY' in sr_local.stdout) and (sr_local.stdout is search('MRP=[1-9]'))) else 'A')) }}
+  tags: [sync_rebuild]
+
+- name: Show the starting point and the chosen path
+  debug:
+    msg:
+      - "{{ inventory_hostname }} ({{ my_db_unique_name }}): {{ sr_local.stdout_lines | map('trim') | select | list or ['no instance'] }}"
+      - "partner: {{ sr_partner.stdout | trim }}"
+      - "broker view: {{ sr_member.stdout_lines | map('trim') | select('search', 'Role|Intended State|Lag|ORA-|Status|SUCCESS|WARNING|ERROR|disabled') | list }}"
+      - "path: {{ sr_path }}{{ ' (force_rebuild)' if (force_rebuild | default(false) | bool) else '' }}"
+  tags: [sync_rebuild]
+
+# ---------------- Path A: (re)mount + restart redo apply ----------------
+- name: "Path A: restart redo apply"
+  when: sr_path == 'A'
+  block:
+    - name: Make sure the instance is mounted (role-aware control script; no-op if up)
+      become: yes
+      become_user: "{{ oracle_user }}"
+      command: /usr/local/bin/oracle-dg-ctl start
+      register: sr_ctl
+      changed_when: "'starting instance' in sr_ctl.stdout or 'mounting' in sr_ctl.stdout"
+
+    - name: Broker APPLY-ON for this member (issued on the primary)
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: >-
+        {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }}
+        "EDIT DATABASE {{ my_db_unique_name }} SET STATE='APPLY-ON'"
+      environment: *oracle_env
+      register: sr_apply_on
+      changed_when: true
+
+    - name: Wait for the broker to report this member SUCCESS with redo apply running
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: |
+        {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} "SHOW DATABASE {{ my_db_unique_name }}"
+        {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+        SET PAGESIZE 0 FEEDBACK OFF HEADING OFF
+        SELECT 'MRP=' || COUNT(*) FROM v$managed_standby WHERE process LIKE 'MRP%';
+        EXIT;
+        EOF
+      environment: *oracle_env
+      register: sr_a_check
+      retries: 12
+      delay: 10
+      until: sr_a_check.stdout is search('Database Status:\s+SUCCESS') and sr_a_check.stdout is search('MRP=[1-9]')
+      changed_when: false
+  rescue:
+    - name: Path A could not fix it -- escalate to a full rebuild (C)
+      set_fact:
+        sr_path: C
+        sr_reason: "path A failed: {{ (ansible_failed_result.stdout_lines | default([]) | select('search', 'ORA-') | list | first) | default(ansible_failed_result.msg | default('')) }}"
+  tags: [sync_rebuild]
+
+# ---------------- Path B: reinstate (flashback) ----------------
+- name: "Path B: reinstate"
+  when: sr_path == 'B'
+  block:
+    - name: Reinstate via the existing reinstate tasks
+      include_tasks: reinstate.yml
+  rescue:
+    - name: Reinstate failed (e.g. flashback logs no longer reach back) -- escalate to C
+      set_fact:
+        sr_path: C
+        sr_reason: "path B failed: {{ (ansible_failed_result.stdout_lines | default([]) | select('search', 'ORA-') | list | first) | default(ansible_failed_result.msg | default('')) }}"
+  tags: [sync_rebuild]
+
+# ---------------- Path C: wipe this host's database + RMAN duplicate ----------------
+- name: "Path C: rebuild this host's database from the current primary"
+  when: sr_path == 'C'
+  block:
+    - name: Why
+      debug:
+        msg: "Full rebuild of {{ my_db_unique_name }} on {{ inventory_hostname }} from {{ other_db_unique_name }}. {{ sr_reason }}"
+
+    # teardown.yml on this host only (--limit). teardown_keep_broker: an old
+    # failed-over primary still reports ROLE=PRIMARY locally, and it must
+    # NOT issue REMOVE CONFIGURATION for the live pair.
+    - name: Wipe this host's database (level-1 teardown, this host only)
+      include_tasks: teardown.yml
+      vars:
+        teardown_keep_broker: true
+
+    - name: Build the standby on this host
+      set_fact:
+        standby_host: "{{ inventory_hostname }}"
+
+    - name: Standby shell instance
+      include_tasks: standby_prep.yml
+
+    - name: RMAN active duplicate from the current primary
+      include_tasks: duplicate_standby.yml
+
+    - name: Re-enable this member in the broker (issued on the primary)
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: |
+        out=$({{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} "ENABLE DATABASE {{ my_db_unique_name }}")
+        echo "$out"
+        # a rebuilt ex-primary can still be flagged "needs reinstatement"; it IS a standby now,
+        # so REINSTATE just clears the flag
+        if echo "$out" | grep -q 'ORA-16661'; then
+          {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} "REINSTATE DATABASE {{ my_db_unique_name }}"
+        fi
+      environment: *oracle_env
+      register: sr_enable
+      changed_when: true
+
+    - name: OS auto-start for the rebuilt database (teardown disabled it)
+      include_tasks: autostart.yml
+
+    - name: DR prep on the rebuilt standby (flashback ON, THREAD 1 SRLs)
+      include_tasks: dr_prep.yml
+  tags: [sync_rebuild]
+
+# ---------------- Verify (every path) ----------------
+- name: Verify -- broker SUCCESS for this member and redo apply running
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} "SHOW DATABASE {{ my_db_unique_name }}"
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF HEADING OFF
+    SELECT 'ROLE=' || database_role || '/' || open_mode || ' FLASHBACK=' || flashback_on FROM v$database;
+    SELECT 'MRP=' || COUNT(*) FROM v$managed_standby WHERE process LIKE 'MRP%';
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: sr_final
+  retries: 18
+  delay: 10
+  until: sr_final.stdout is search('Database Status:\s+SUCCESS') and sr_final.stdout is search('MRP=[1-9]')
+  changed_when: false
+  tags: [sync_rebuild]
+
+- name: Display the result
+  debug:
+    msg:
+      - "{{ inventory_hostname }} ({{ my_db_unique_name }}) -- path taken: {{ sr_path }}{{ (' | ' ~ sr_reason) if sr_reason else '' }}"
+      - "{{ sr_final.stdout_lines | map('trim') | select('search', 'Role|Transport Lag|Apply Lag|SUCCESS|ROLE=|MRP=') | list }}"
+  tags: [sync_rebuild]

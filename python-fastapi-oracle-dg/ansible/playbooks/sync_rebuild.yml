@@ -1,0 +1,23 @@
+---
+# DR sync / standby rebuild of ONE host (--limit vm3|vm4): restart apply ->
+# reinstate -> full RMAN re-duplicate from the current primary, escalating
+# only as far as needed. The live primary is never rebuilt.
+# Extra var force_rebuild=true skips straight to the full rebuild.
+- name: Sync or rebuild the --limit host as a standby of the current primary
+  hosts: oracle_servers
+  become: yes
+  gather_facts: no
+
+  pre_tasks:
+    - name: Require exactly one target host (--limit vm3 or vm4)
+      assert:
+        that:
+          - ansible_play_hosts_all | length == 1
+        fail_msg: "Run with --limit vm3 or --limit vm4 -- the host whose standby database should be synced/rebuilt."
+      run_once: true
+
+  tasks:
+    - name: Run sync_rebuild tasks
+      include_role:
+        name: oracle_dg
+        tasks_from: sync_rebuild.yml

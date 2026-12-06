@@ -245,3 +245,40 @@ def test_uninstall_never_deletes_the_staged_rpm():
     text = Path("ansible/roles/oracle_dg/tasks/uninstall.yml").read_text()
     deleted = text.split("Delete Oracle directories and the swapfile")[1].split("- name:")[0]
     assert "oracle_stage_dir" not in deleted and "u01_mount" not in deleted
+
+
+def test_sync_rebuild_rejects_bad_target(client):
+    assert client.post("/api/v1/deploy/sync-rebuild", params={"target": "vm1"}).status_code == 400
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_sync_rebuild_runs_limited_to_target_and_passes_force(client, monkeypatch, force):
+    from app.routes import deploy as deploy_routes
+
+    calls = []
+    monkeypatch.setattr(deploy_routes.deployer, "_history", [])
+    monkeypatch.setattr(deploy_routes.deployer.ansible, "run_playbook",
+                        lambda name, **kw: calls.append((name, kw.get("limit"), kw["extra_vars"]["force_rebuild"]))
+                        or {"success": True, "playbook": name})
+    r = client.post("/api/v1/deploy/sync-rebuild", params={"target": "vm3", "force": str(force).lower()})
+    assert r.status_code == 200 and r.json()["force"] is force
+    assert calls == [("sync_rebuild.yml", "vm3", force)]
+
+
+def test_sync_rebuild_respects_409_guard(client, monkeypatch):
+    from app.routes import deploy as deploy_routes
+
+    monkeypatch.setattr(deploy_routes.deployer, "_history", [])
+    deploy_routes.deployer.start_task("switchover-vm4")
+    assert client.post("/api/v1/deploy/sync-rebuild", params={"target": "vm4"}).status_code == 409
+
+
+def test_standby_build_has_no_hardcoded_vm4_or_orcl_p():
+    """The standby build must work in either direction (rebuild vm3 as standby after a role swap)."""
+    from pathlib import Path
+
+    for f in ("standby_prep.yml", "duplicate_standby.yml"):
+        code = "\n".join(l for l in Path(f"ansible/roles/oracle_dg/tasks/{f}").read_text().splitlines()
+                         if not l.lstrip().startswith("#"))
+        assert "'vm4'" not in code and "primary_db_unique_name | upper" not in code, f
+    assert "teardown_keep_broker" in Path("ansible/roles/oracle_dg/tasks/teardown.yml").read_text()

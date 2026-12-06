@@ -52,7 +52,10 @@
   register: td_broker
   changed_when: "'Removed configuration' in td_broker.stdout"
   failed_when: false
-  when: "'ROLE=PRIMARY' in td_state.stdout"
+  # teardown_keep_broker: set by sync_rebuild.yml when wiping ONE member of a
+  # live pair -- a stale, failed-over old primary still says ROLE=PRIMARY
+  # locally and must not remove the configuration the new primary owns.
+  when: "'ROLE=PRIMARY' in td_state.stdout and not (teardown_keep_broker | default(false) | bool)"
   tags: [teardown]
 
 - name: Stop and disable OS auto-start (oracle-dg.service = SHUTDOWN IMMEDIATE)

@@ -3,10 +3,22 @@
 # duplicate into. No database exists here yet -- just enough of an instance
 # for AUXILIARY connections to attach to.
 
+# Which host gets the standby, and which database it is copied from.
+# standby_host defaults to vm4 (the original build); sync_rebuild.yml sets it
+# to whichever host is being rebuilt, so this also works after a switchover
+# or failover (vm3 rebuilt as a standby of orcl_s). Each host keeps the
+# db_unique_name it OWNS (vm3 -> orcl_p, vm4 -> orcl_s) whatever its role.
+- name: Work out the standby host, its db_unique_name and the source database
+  set_fact:
+    sb_db_unique_name: "{{ (hostvars[standby_host].oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+    src_db_unique_name: "{{ (hostvars[standby_host].oracle_role == 'primary') | ternary(standby_db_unique_name, primary_db_unique_name) }}"
+    src_host: "{{ (groups['oracle_servers'] | difference([standby_host])) | first }}"
+  tags: [standby_prep, duplicate]
+
 - name: Check whether the standby has already been duplicated
   stat:
     path: "{{ oracle_home }}/dbs/spfile{{ oracle_sid }}.ora"
-  when: inventory_hostname == 'vm4'
+  when: inventory_hostname == standby_host
   register: standby_spfile_stat
   tags:
     - standby_prep
@@ -22,11 +34,11 @@
     - "{{ oracle_base }}/admin"
     - "{{ oracle_base }}/admin/{{ oracle_sid }}"
     - "{{ oracle_base }}/admin/{{ oracle_sid }}/adump"
-    - "{{ oracle_base }}/admin/{{ standby_db_unique_name }}"
-    - "{{ oracle_base }}/admin/{{ standby_db_unique_name }}/adump"
+    - "{{ oracle_base }}/admin/{{ sb_db_unique_name }}"
+    - "{{ oracle_base }}/admin/{{ sb_db_unique_name }}/adump"
     - "{{ db_data_dir }}"
     - "{{ db_fra_dir }}"
-  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
   tags:
     - standby_prep
 
@@ -38,7 +50,7 @@
     group: "{{ oracle_group }}"
     mode: '0750'
     recurse: yes
-  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
   tags:
     - standby_prep
 
@@ -49,18 +61,31 @@
     owner: "{{ oracle_user }}"
     group: "{{ oracle_group }}"
     mode: '0640'
-  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
   tags:
     - standby_prep
 
-- name: Copy the primary's password file onto the standby
+# Fetch it fresh from the CURRENT source each time: after a teardown the
+# controller relay is empty, and after a role change the source isn't vm3.
+- name: Fetch the source database's password file to the controller relay
+  fetch:
+    src: "{{ oracle_home }}/dbs/orapw{{ oracle_sid }}"
+    dest: "{{ local_cert_relay_dir }}/"
+    flat: yes
+  delegate_to: "{{ src_host }}"
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
+  tags:
+    - standby_prep
+    - relay
+
+- name: Copy the source's password file onto the standby
   copy:
     src: "{{ local_cert_relay_dir }}/orapw{{ oracle_sid }}"
     dest: "{{ oracle_home }}/dbs/orapw{{ oracle_sid }}"
     owner: "{{ oracle_user }}"
     group: "{{ oracle_group }}"
     mode: '0640'
-  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
   tags:
     - standby_prep
     - relay
@@ -76,7 +101,7 @@
   environment:
     ORACLE_HOME: "{{ oracle_home }}"
     ORACLE_SID: "{{ oracle_sid }}"
-  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
   changed_when: true
   tags:
     - standby_prep
@@ -85,14 +110,14 @@
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
-    {{ oracle_home }}/bin/sqlplus -s sys/'{{ oracle_pwd }}'@{{ standby_db_unique_name | upper }} as sysdba <<'EOF'
+    {{ oracle_home }}/bin/sqlplus -s sys/'{{ oracle_pwd }}'@{{ sb_db_unique_name | upper }} as sysdba <<'EOF'
     SELECT status FROM v$instance;
     EXIT;
     EOF
   environment:
     ORACLE_HOME: "{{ oracle_home }}"
   register: standby_tns_check
-  when: inventory_hostname == 'vm4'
+  when: inventory_hostname == standby_host
   changed_when: false
   failed_when: "'STARTED' not in standby_tns_check.stdout and 'MOUNTED' not in standby_tns_check.stdout and 'OPEN' not in standby_tns_check.stdout"
   tags:

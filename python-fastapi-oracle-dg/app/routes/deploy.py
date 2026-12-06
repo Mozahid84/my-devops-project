@@ -331,3 +331,18 @@ async def deploy_reset_baseline(background_tasks: BackgroundTasks):
                                    message="Reset to bare VMs started (teardown + uninstall)", minutes=8)
     background_tasks.add_task(deployer.deploy_reset_baseline, task_id)
     return body
+
+
+
+@router.post("/sync-rebuild")
+async def deploy_sync_rebuild(background_tasks: BackgroundTasks, target: str, force: bool = False):
+    """DR sync / standby rebuild of `target` (vm3 or vm4) from the current primary, escalating only
+    as far as needed: A restart redo apply -> B reinstate (flashback, after a failover) -> C wipe that
+    host's database and RMAN-duplicate it again. force=true goes straight to C.
+    Refuses if `target` is the live primary. The primary is never rebuilt (unlike /rewind)."""
+    logger.info(f"Received deployment request - Sync/rebuild {target} (force={force})")
+    task_id, body = _start_dr_task(f"sync-rebuild-{target}", playbook="sync_rebuild.yml", target=target,
+                                   message=f"Sync/rebuild of {target} started (force={force})", minutes=6)
+    background_tasks.add_task(deployer.deploy_sync_rebuild, task_id, target, force)
+    body["force"] = force
+    return body

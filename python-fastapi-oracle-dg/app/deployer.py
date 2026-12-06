@@ -148,6 +148,11 @@ class AnsibleOracleDeployer:
     def deploy_reinstate(self, task_id: str, target: str) -> None:
         self._run_task(task_id, lambda: self.ansible.run_playbook("reinstate.yml", limit=target, extra_vars=self._build_extra_vars()))
 
+    def deploy_sync_rebuild(self, task_id: str, target: str, force: bool = False) -> None:
+        """Sync/rebuild ONE standby: restart apply -> reinstate -> full re-duplicate (escalates as needed)."""
+        extra = {**self._build_extra_vars(), "force_rebuild": bool(force)}
+        self._run_task(task_id, lambda: self.ansible.run_playbook("sync_rebuild.yml", limit=target, extra_vars=extra))
+
     def deploy_full_dg(self, task_id: str) -> None:
         self._run_task(task_id, self._run_full_dg_sequence)
 
