@@ -14,9 +14,15 @@
 > [`mssql-dr-sync-rebuild-implementation.md`](mssql-dr-sync-rebuild-implementation.md)
 > has to its own failover guide.
 >
-> Same caveat as the rest of this series: **a plan to review, not a record
-> of a working build** — nothing here has run against `devops_VM3`/
-> `devops_VM4` yet.
+> **Status (2026-12-06): implemented and live-tested.**
+> `POST /deploy/sync-rebuild?target=vm3|vm4[&force=true]` escalates
+> **NONE → A restart apply → B reinstate → C full re-duplicate of that one
+> host**, falling through automatically when a cheaper path fails. It
+> refuses to touch the live primary. Every path was run on the real pair,
+> including rebuilding **vm3 as a standby of `orcl_s`** after a switchover.
+> The listings below are the real code. See
+> [How it ended up](#how-it-ended-up-differences-from-the-plan) and
+> [Live results](#live-results-2026-12-06).
 
 > **Update 2026-11-29 (applies to everything below):** the build this doc extends is now
 > real code in `python-fastapi-oracle-dg/`, with three changes that affect this doc:
@@ -58,7 +64,7 @@ membership count.
 **The gotcha that makes this guide worth reading before you write your own
 version: don't trust `v$database.database_role` to decide which path
 applies.** After a forced failover, the *old* primary's own instance never
-got the memo — query `v\$database` locally on it and it will often still
+got the memo — query `v$database` locally on it and it will often still
 proudly report `database_role = PRIMARY`, right up until `REINSTATE`
 actually runs. That field reflects what the local instance believes about
 itself, not what the broker configuration (which has moved on) says is
@@ -84,6 +90,18 @@ covers however long it's been since the failover — no data moves over the
 network at all. Doing a full re-duplication first would be reaching for the
 expensive tool before trying the cheap one Oracle built specifically for
 this scenario.
+
+## How it ended up (differences from the plan)
+
+| Plan | Built / why |
+|---|---|
+| Two paths: A (restart apply), B (reinstate) | **Four outcomes: NONE / A / B / C.** **Path C** (wipe this host's database, then RMAN active duplicate from the current primary) was missing, but it's the case nothing else covered: lost or corrupt standby files, a rebuilt VM, flashback logs that no longer reach back, missing archive logs. `/rewind` isn't a substitute because it deletes the **primary** too. |
+| Branch once | **Escalate with `block`/`rescue`:** a failed A or B sets `sr_path=C` and the rebuild runs in the same call. Seen live: A failed with `ORA-16766: Redo Apply is stopped` (datafiles gone) and C rebuilt the standby. |
+| Path B re-implemented | B **includes the existing `reinstate.yml`** (proven in the 2026-12-04 failover drill); no duplicate code. |
+| Decide from the broker view | Kept. The primary's `SHOW DATABASE <member>` decides (an old failed-over primary still says PRIMARY locally). Plus: **refuse unless the partner is an open primary**. That covers "target is the real primary" and "no source to copy from". |
+| Standby build fixed to vm4 / `ORCL_P` | **`standby_prep.yml`/`duplicate_standby.yml` generalized**: `standby_host` (default `vm4`) plus `sb_db_unique_name`/`src_db_unique_name`/`src_host` from the inventory, and the password file is fetched fresh from the **current** source. Path C sets `standby_host` to the target, so vm3 can be rebuilt as a standby of `orcl_s`. |
+| — | Path C wipes with `teardown.yml` limited to the target, with **`teardown_keep_broker: true`**: a stale old primary still reports `ROLE=PRIMARY` locally and must not run `REMOVE CONFIGURATION` against the live pair. After the duplicate: broker `ENABLE DATABASE` (plus `REINSTATE` if the member is still flagged ORA-16661), `autostart.yml` (teardown disabled the unit), and `dr_prep.yml` (Flashback is not copied by the duplicate). |
+| `force` not planned | `force=true` goes straight to C (e.g. a known-bad standby). |
 
 ## Prerequisites
 
@@ -124,139 +142,233 @@ file can't safely check that by querying `v$database` on the target itself.
 
 ```yaml
 ---
-# Resynchronize or reinstate a database that has fallen behind or dropped
-# out of the Data Guard configuration. Safe to re-run. Invoked with --limit
-# against the single database being rebuilt.
+# DR sync / standby rebuild for ONE host (--limit <target>), escalating from
+# the cheapest fix to the most thorough one:
+#   NONE  member healthy and applying            -> nothing to do
+#   A     broker member, redo apply stalled or
+#         instance down                           -> (re)mount + APPLY-ON
+#   B     old primary after a forced failover    -> REINSTATE (reinstate.yml, flashback)
+#   C     A/B impossible or failed, files lost,
+#         or force_rebuild=true                   -> wipe THIS host's database
+#                                                    (teardown.yml) and RMAN-duplicate
+#                                                    it again from the current primary
+# A failed A or B falls through to C automatically (block/rescue).
+# The partner (the live primary) is never modified, only the broker metadata
+# about this member. Unlike /rewind, this never deletes the primary.
+#
+# The decision is based on the PRIMARY's broker view of this member, not on
+# this host's own v$database: an old, failed-over primary still believes it's
+# PRIMARY until it's reinstated.
 
-- name: Verify Oracle connectivity on the rebuild target
-  become: yes
-  become_user: "{{ oracle_user }}"
-  shell: |
-    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
-    SELECT 1 FROM dual;
-    EXIT;
-    EOF
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
-    ORACLE_SID: "{{ oracle_sid }}"
-  register: connectivity_check
-  retries: 5
-  delay: 5
-  until: connectivity_check.rc == 0
-  changed_when: false
-  tags:
-    - sync_rebuild
-
-- name: Compute this host's db_unique_name
+- name: Compute db_unique_names for this host and its partner
   set_fact:
     my_db_unique_name: "{{ (oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
-  tags:
-    - sync_rebuild
+    other_db_unique_name: "{{ (oracle_role == 'primary') | ternary(standby_db_unique_name, primary_db_unique_name) }}"
+    sr_reason: ""
+  tags: [sync_rebuild]
 
-- name: Check this database's status as the broker sees it
-  become: yes
-  become_user: "{{ oracle_user }}"
-  shell: |
-    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ my_db_unique_name | upper }} "SHOW DATABASE {{ my_db_unique_name }}"
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
-  register: broker_status_check
-  changed_when: false
-  failed_when: false
-  tags:
-    - sync_rebuild
-
-# --- Path A: still a healthy broker member, apply just stalled ---
-
-- name: Restart managed recovery (still a member, apply stalled)
-  become: yes
-  become_user: "{{ oracle_user }}"
-  shell: |
-    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
-    ALTER DATABASE RECOVER MANAGED STANDBY DATABASE CANCEL;
-    ALTER DATABASE RECOVER MANAGED STANDBY DATABASE USING CURRENT LOGFILE DISCONNECT;
-    EXIT;
-    EOF
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
-    ORACLE_SID: "{{ oracle_sid }}"
-  when: "'Database Status:' in broker_status_check.stdout and 'ERROR' not in broker_status_check.stdout"
-  changed_when: true
-  tags:
-    - sync_rebuild
-
-# --- Path B: fell out of the configuration -- reinstate via flashback ---
-
-- name: Attempt REINSTATE DATABASE (uses Flashback Database, no network copy)
-  become: yes
-  become_user: "{{ oracle_user }}"
-  shell: |
-    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ my_db_unique_name | upper }} <<EOF
-    REINSTATE DATABASE {{ my_db_unique_name }};
-    EXIT;
-    EOF
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
-  register: reinstate_result
-  when: "'ERROR' in broker_status_check.stdout"
-  changed_when: true
-  failed_when: false
-  tags:
-    - sync_rebuild
-
-- name: Fail clearly if REINSTATE did not succeed
-  fail:
-    msg: >-
-      REINSTATE DATABASE {{ my_db_unique_name }} did not complete cleanly
-      (see reinstate_result.stdout above -- likely the Flashback Database
-      window doesn't cover how long ago the failover happened). This
-      guide's automation stops here; a full re-duplication of a
-      role-reversed host isn't implemented yet -- see "What could still go
-      wrong" in oracle-dataguard-sync-rebuild-implementation.md for the
-      manual fallback.
-  when: "'ERROR' in broker_status_check.stdout and reinstate_result is defined and 'ORA-' in reinstate_result.stdout"
-  tags:
-    - sync_rebuild
-
-# --- Verify, either path ---
-
-- name: Wait for apply lag to reach zero
+- name: Read this host's instance state, role and redo apply
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
     {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
     SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
-    SELECT value FROM v\$dataguard_stats WHERE name = 'apply lag';
+    SELECT 'STATE=' || status FROM v$instance;
+    SELECT 'ROLE=' || database_role || '/' || open_mode FROM v$database;
+    SELECT 'MRP=' || COUNT(*) FROM v$managed_standby WHERE process LIKE 'MRP%';
     EXIT;
     EOF
-  environment:
+  environment: &oracle_env
     ORACLE_HOME: "{{ oracle_home }}"
+    ORACLE_BASE: "{{ oracle_base }}"
     ORACLE_SID: "{{ oracle_sid }}"
-  register: lag_wait
-  retries: 30
-  delay: 10
-  until: (lag_wait.stdout | trim) == '+00 00:00:00' or (lag_wait.stdout | trim) == ''
+  register: sr_local
   changed_when: false
-  tags:
-    - sync_rebuild
+  failed_when: false
+  tags: [sync_rebuild]
 
-- name: Display final broker status
+- name: Probe the partner (must be the open primary to sync from)
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
-    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ my_db_unique_name | upper }} "SHOW DATABASE {{ my_db_unique_name }}"
-  environment:
-    ORACLE_HOME: "{{ oracle_home }}"
-  register: final_status
+    timeout 30 {{ oracle_home }}/bin/sqlplus -s -L sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF HEADING OFF ECHO OFF
+    SELECT 'PARTNER=' || database_role || '/' || open_mode FROM v$database;
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: sr_partner
   changed_when: false
-  tags:
-    - sync_rebuild
+  failed_when: false
+  tags: [sync_rebuild]
 
-- name: Display result
+- name: Refuse if there is no open primary to sync from
+  fail:
+    msg: >-
+      Refusing sync-rebuild of {{ my_db_unique_name }}: its partner {{ other_db_unique_name }} is not an
+      open primary ({{ (sr_partner.stdout | trim) or 'unreachable' }}). If THIS host is the real primary,
+      there's nothing to rebuild here -- rebuild the other host instead (or /switchover / /failover first).
+  when: sr_partner.stdout is not search('PARTNER=PRIMARY/READ WRITE')
+  tags: [sync_rebuild]
+
+- name: Ask the primary's broker about this member
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: >-
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }}
+    "SHOW DATABASE {{ my_db_unique_name }}"
+  environment: *oracle_env
+  register: sr_member
+  changed_when: false
+  failed_when: false
+  tags: [sync_rebuild]
+
+- name: Decide the path
+  set_fact:
+    sr_path: >-
+      {{ 'C' if (force_rebuild | default(false) | bool) else ('B' if (sr_member.stdout is search('ORA-16661|[Rr]einstate')) else ('NONE' if (sr_member.stdout is search('Database Status:\s+SUCCESS') and ('ROLE=PHYSICAL STANDBY' in sr_local.stdout) and (sr_local.stdout is search('MRP=[1-9]'))) else 'A')) }}
+  tags: [sync_rebuild]
+
+- name: Show the starting point and the chosen path
   debug:
-    msg: "{{ final_status.stdout_lines }}"
-  tags:
-    - sync_rebuild
+    msg:
+      - "{{ inventory_hostname }} ({{ my_db_unique_name }}): {{ sr_local.stdout_lines | map('trim') | select | list or ['no instance'] }}"
+      - "partner: {{ sr_partner.stdout | trim }}"
+      - "broker view: {{ sr_member.stdout_lines | map('trim') | select('search', 'Role|Intended State|Lag|ORA-|Status|SUCCESS|WARNING|ERROR|disabled') | list }}"
+      - "path: {{ sr_path }}{{ ' (force_rebuild)' if (force_rebuild | default(false) | bool) else '' }}"
+  tags: [sync_rebuild]
+
+# ---------------- Path A: (re)mount + restart redo apply ----------------
+- name: "Path A: restart redo apply"
+  when: sr_path == 'A'
+  block:
+    - name: Make sure the instance is mounted (role-aware control script; no-op if up)
+      become: yes
+      become_user: "{{ oracle_user }}"
+      command: /usr/local/bin/oracle-dg-ctl start
+      register: sr_ctl
+      changed_when: "'starting instance' in sr_ctl.stdout or 'mounting' in sr_ctl.stdout"
+
+    - name: Broker APPLY-ON for this member (issued on the primary)
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: >-
+        {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }}
+        "EDIT DATABASE {{ my_db_unique_name }} SET STATE='APPLY-ON'"
+      environment: *oracle_env
+      register: sr_apply_on
+      changed_when: true
+
+    - name: Wait for the broker to report this member SUCCESS with redo apply running
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: |
+        {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} "SHOW DATABASE {{ my_db_unique_name }}"
+        {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+        SET PAGESIZE 0 FEEDBACK OFF HEADING OFF
+        SELECT 'MRP=' || COUNT(*) FROM v$managed_standby WHERE process LIKE 'MRP%';
+        EXIT;
+        EOF
+      environment: *oracle_env
+      register: sr_a_check
+      retries: 12
+      delay: 10
+      until: sr_a_check.stdout is search('Database Status:\s+SUCCESS') and sr_a_check.stdout is search('MRP=[1-9]')
+      changed_when: false
+  rescue:
+    - name: Path A could not fix it -- escalate to a full rebuild (C)
+      set_fact:
+        sr_path: C
+        sr_reason: "path A failed: {{ (ansible_failed_result.stdout_lines | default([]) | select('search', 'ORA-') | list | first) | default(ansible_failed_result.msg | default('')) }}"
+  tags: [sync_rebuild]
+
+# ---------------- Path B: reinstate (flashback) ----------------
+- name: "Path B: reinstate"
+  when: sr_path == 'B'
+  block:
+    - name: Reinstate via the existing reinstate tasks
+      include_tasks: reinstate.yml
+  rescue:
+    - name: Reinstate failed (e.g. flashback logs no longer reach back) -- escalate to C
+      set_fact:
+        sr_path: C
+        sr_reason: "path B failed: {{ (ansible_failed_result.stdout_lines | default([]) | select('search', 'ORA-') | list | first) | default(ansible_failed_result.msg | default('')) }}"
+  tags: [sync_rebuild]
+
+# ---------------- Path C: wipe this host's database + RMAN duplicate ----------------
+- name: "Path C: rebuild this host's database from the current primary"
+  when: sr_path == 'C'
+  block:
+    - name: Why
+      debug:
+        msg: "Full rebuild of {{ my_db_unique_name }} on {{ inventory_hostname }} from {{ other_db_unique_name }}. {{ sr_reason }}"
+
+    # teardown.yml on this host only (--limit). teardown_keep_broker: an old
+    # failed-over primary still reports ROLE=PRIMARY locally, and it must
+    # NOT issue REMOVE CONFIGURATION for the live pair.
+    - name: Wipe this host's database (level-1 teardown, this host only)
+      include_tasks: teardown.yml
+      vars:
+        teardown_keep_broker: true
+
+    - name: Build the standby on this host
+      set_fact:
+        standby_host: "{{ inventory_hostname }}"
+
+    - name: Standby shell instance
+      include_tasks: standby_prep.yml
+
+    - name: RMAN active duplicate from the current primary
+      include_tasks: duplicate_standby.yml
+
+    - name: Re-enable this member in the broker (issued on the primary)
+      become: yes
+      become_user: "{{ oracle_user }}"
+      shell: |
+        out=$({{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} "ENABLE DATABASE {{ my_db_unique_name }}")
+        echo "$out"
+        # a rebuilt ex-primary can still be flagged "needs reinstatement"; it IS a standby now,
+        # so REINSTATE just clears the flag
+        if echo "$out" | grep -q 'ORA-16661'; then
+          {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} "REINSTATE DATABASE {{ my_db_unique_name }}"
+        fi
+      environment: *oracle_env
+      register: sr_enable
+      changed_when: true
+
+    - name: OS auto-start for the rebuilt database (teardown disabled it)
+      include_tasks: autostart.yml
+
+    - name: DR prep on the rebuilt standby (flashback ON, THREAD 1 SRLs)
+      include_tasks: dr_prep.yml
+  tags: [sync_rebuild]
+
+# ---------------- Verify (every path) ----------------
+- name: Verify -- broker SUCCESS for this member and redo apply running
+  become: yes
+  become_user: "{{ oracle_user }}"
+  shell: |
+    {{ oracle_home }}/bin/dgmgrl -silent sys/'{{ oracle_pwd }}'@{{ other_db_unique_name | upper }} "SHOW DATABASE {{ my_db_unique_name }}"
+    {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+    SET PAGESIZE 0 FEEDBACK OFF HEADING OFF
+    SELECT 'ROLE=' || database_role || '/' || open_mode || ' FLASHBACK=' || flashback_on FROM v$database;
+    SELECT 'MRP=' || COUNT(*) FROM v$managed_standby WHERE process LIKE 'MRP%';
+    EXIT;
+    EOF
+  environment: *oracle_env
+  register: sr_final
+  retries: 18
+  delay: 10
+  until: sr_final.stdout is search('Database Status:\s+SUCCESS') and sr_final.stdout is search('MRP=[1-9]')
+  changed_when: false
+  tags: [sync_rebuild]
+
+- name: Display the result
+  debug:
+    msg:
+      - "{{ inventory_hostname }} ({{ my_db_unique_name }}) -- path taken: {{ sr_path }}{{ (' | ' ~ sr_reason) if sr_reason else '' }}"
+      - "{{ sr_final.stdout_lines | map('trim') | select('search', 'Role|Transport Lag|Apply Lag|SUCCESS|ROLE=|MRP=') | list }}"
+  tags: [sync_rebuild]
 ```
 
 Two things worth being upfront about here, in keeping with this series'
@@ -274,148 +386,136 @@ Oracle equivalent of the same "make it safe to call twice" property.
 
 ```yaml
 ---
-- name: Resynchronize or reinstate a database in the Data Guard configuration
+# DR sync / standby rebuild of ONE host (--limit vm3|vm4): restart apply ->
+# reinstate -> full RMAN re-duplicate from the current primary, escalating
+# only as far as needed. The live primary is never rebuilt.
+# Extra var force_rebuild=true skips straight to the full rebuild.
+- name: Sync or rebuild the --limit host as a standby of the current primary
   hosts: oracle_servers
   become: yes
-  gather_facts: yes
+  gather_facts: no
+
+  pre_tasks:
+    - name: Require exactly one target host (--limit vm3 or vm4)
+      assert:
+        that:
+          - ansible_play_hosts_all | length == 1
+        fail_msg: "Run with --limit vm3 or --limit vm4 -- the host whose standby database should be synced/rebuilt."
+      run_once: true
 
   tasks:
-    - name: Run sync-rebuild tasks
+    - name: Run sync_rebuild tasks
       include_role:
         name: oracle_dg
         tasks_from: sync_rebuild.yml
-      tags:
-        - sync_rebuild
 ```
 
 ### 3. `app/deployer.py` addition
 
 ```python
-def deploy_sync_rebuild(self, task_id: str, target: str) -> None:
-    self._run_task(
-        task_id,
-        lambda: self.ansible.run_playbook(
-            "sync_rebuild.yml",
-            limit=target,
-            extra_vars=self._build_extra_vars(),
-        ),
-    )
+    def deploy_sync_rebuild(self, task_id: str, target: str, force: bool = False) -> None:
+        """Sync/rebuild ONE standby: restart apply -> reinstate -> full re-duplicate (escalates as needed)."""
+        extra = {**self._build_extra_vars(), "force_rebuild": bool(force)}
+        self._run_task(task_id, lambda: self.ansible.run_playbook("sync_rebuild.yml", limit=target, extra_vars=extra))
 ```
 
 ### 4. `app/routes/deploy.py` addition
 
 ```python
 @router.post("/sync-rebuild")
-async def deploy_sync_rebuild(background_tasks: BackgroundTasks, target: str):
-    """Resynchronize or reinstate `target` ('vm3' or 'vm4') in the Data Guard configuration.
-
-    Restarts managed recovery if the database is still a healthy broker
-    member with stalled apply, or attempts REINSTATE DATABASE (via
-    Flashback Database) if it fell out of the configuration entirely.
-    """
-    if target not in ("vm3", "vm4"):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="target must be 'vm3' or 'vm4'")
-
-    logger.info(f"Received deployment request - Sync rebuild {target}")
-    try:
-        task_id = deployer.start_task(f"sync-rebuild-{target}")
-        background_tasks.add_task(deployer.deploy_sync_rebuild, task_id, target)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": f"Sync rebuild for {target} started",
-            "engine": "ansible",
-            "playbook": "sync_rebuild.yml",
-            "target": target,
-            "estimated_duration_minutes": 10,
-        }
-    except Exception as e:
-        logger.error(f"Error initiating sync rebuild: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate sync rebuild: {str(e)}")
+async def deploy_sync_rebuild(background_tasks: BackgroundTasks, target: str, force: bool = False):
+    """DR sync / standby rebuild of `target` (vm3 or vm4) from the current primary, escalating only
+    as far as needed: A restart redo apply -> B reinstate (flashback, after a failover) -> C wipe that
+    host's database and RMAN-duplicate it again. force=true goes straight to C.
+    Refuses if `target` is the live primary. The primary is never rebuilt (unlike /rewind)."""
+    logger.info(f"Received deployment request - Sync/rebuild {target} (force={force})")
+    task_id, body = _start_dr_task(f"sync-rebuild-{target}", playbook="sync_rebuild.yml", target=target,
+                                   message=f"Sync/rebuild of {target} started (force={force})", minutes=6)
+    background_tasks.add_task(deployer.deploy_sync_rebuild, task_id, target, force)
+    body["force"] = force
+    return body
 ```
 
 (`POST /deploy/validate` — used below for precheck/postcheck — already
 exists from the build guide; nothing new to add for it here.)
 
-### 5. Docs to update
+### 4b. Generalized standby build (`standby_prep.yml`, `duplicate_standby.yml`)
 
-- [`oracle-fastapi-build-from-scratch.md`](oracle-fastapi-build-from-scratch.md) —
-  add Flashback Database to `primary_db.yml`/`standby_prep.yml` in a future
-  revision (see Prerequisites above); until then, note it as a manual step
-  in that guide's Prerequisites section too, so it isn't only documented
-  here.
-- Once `python-fastapi-oracle-dg/CHANGELOG.md`/`RUNBOOK.md` exist — add the
-  `sync-rebuild` addition there: the two code paths (restart-apply vs.
-  reinstate), why it branches on broker status rather than
-  `v$database.database_role`, and whether the `REINSTATE` path has actually
-  been exercised against a real forced-failover drill yet.
+The fact block at the top of both files (default `standby_host: vm4` in
+`defaults/main.yml`):
+
+```yaml
+# Which host gets the standby, and which database it is copied from.
+# standby_host defaults to vm4 (the original build); sync_rebuild.yml sets it
+# to whichever host is being rebuilt, so this also works after a switchover
+# or failover (vm3 rebuilt as a standby of orcl_s). Each host keeps the
+# db_unique_name it OWNS (vm3 -> orcl_p, vm4 -> orcl_s) whatever its role.
+- name: Work out the standby host, its db_unique_name and the source database
+  set_fact:
+    sb_db_unique_name: "{{ (hostvars[standby_host].oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+    src_db_unique_name: "{{ (hostvars[standby_host].oracle_role == 'primary') | ternary(standby_db_unique_name, primary_db_unique_name) }}"
+    src_host: "{{ (groups['oracle_servers'] | difference([standby_host])) | first }}"
+  tags: [standby_prep, duplicate]
+```
+
+Every `inventory_hostname == 'vm4'` became `== standby_host`, the AUXILIARY
+side uses `sb_db_unique_name`, the TARGET (source) uses
+`src_db_unique_name`, and `standby_prep.yml` fetches `orapw<SID>` from
+`src_host` before copying it.
+
+### 5. Docs updated
+
+- This guide (real code, results).
+- [`oracle-fastapi-build-from-scratch.md`](oracle-fastapi-build-from-scratch.md):
+  journal #51–57, lessons, tracker #7 done.
 
 ## Run it — CLI
 
-**All-in-one** (the task file figures out which of the two broken states
-applies and does the right thing):
 ```bash
-curl -X POST "http://localhost:8001/api/v1/deploy/sync-rebuild?target=vm3"
-tail -f logs/ansible.log
-curl http://localhost:8001/api/v1/deploy/history | jq '.executions[0]'
+B=http://192.168.70.131:8001/api/v1
+curl -X POST "$B/deploy/sync-rebuild?target=vm4"              # escalate as needed
+curl -X POST "$B/deploy/sync-rebuild?target=vm4&force=true"   # straight to a full rebuild
+curl $B/deploy/status                                         # poll
 ```
+The playbook's last message says which path it took (`path taken: NONE|A|B|C`,
+plus why it escalated). On VM3:
+`grep "path taken" ~/devops/my-devops-project/python-fastapi-oracle-dg/logs/ansible.log | tail -1`.
 
-**Stage by stage** — precheck, rebuild, postcheck, same three-phase shape
-as the failover guide:
-```bash
-# 1. Precheck: confirm vm3 really is broken
-curl -X POST http://localhost:8001/api/v1/deploy/validate
-curl http://localhost:8001/api/v1/deploy/history | jq '.executions[0].results'
-
-# 2. Rebuild
-curl -X POST "http://localhost:8001/api/v1/deploy/sync-rebuild?target=vm3"
-curl http://localhost:8001/api/v1/deploy/history | jq '.executions[0]'
-
-# 3. Postcheck: confirm vm3 is PHYSICAL STANDBY / SUCCESS again
-curl -X POST http://localhost:8001/api/v1/deploy/validate
-curl http://localhost:8001/api/v1/deploy/history | jq '.executions[0].results'
-```
-
-**Full DR round-trip drill** (continuing the failover guide's drill, so you
-practice the whole loop end to end):
-```bash
-# vm3 was shut down, vm4 was force-failed-over to primary (failover guide)
-# bring vm3's instance back up first:
-sudo -u oracle bash -c "\$ORACLE_HOME/bin/sqlplus -s / as sysdba <<'EOF'
-STARTUP MOUNT;
-EOF"
-
-curl -X POST "http://localhost:8001/api/v1/deploy/sync-rebuild?target=vm3"
-# vm3 is now PHYSICAL STANDBY again, synchronized to vm4
-
-# optional: switch back to vm3 as primary once it's healthy
-curl -X POST "http://localhost:8001/api/v1/deploy/switchover?target=vm3"
-```
+Use **`target` = the host whose database should be (re)made the standby**:
+normally vm4, or vm3 after a switchover/failover. Calling it on the live
+primary is refused.
 
 ## Run it — Swagger UI
 
-**All-in-one:**
-1. Expand **POST /api/v1/deploy/sync-rebuild**, **Try it out**, fill
-   `target=vm3`, **Execute**.
-2. **GET /api/v1/deploy/history** → **Execute**, watch `status` go
-   `running` → `success`/`failed`.
-
-**Stage by stage:**
-1. **POST /api/v1/deploy/validate** → **Execute**, then
-   **GET /api/v1/deploy/history** → **Execute** to see vm3's broken state.
-2. **POST /api/v1/deploy/sync-rebuild** with `target=vm3` → **Execute**.
-3. **POST /api/v1/deploy/validate** → **Execute**, then
-   **GET /api/v1/deploy/history** → **Execute** to confirm vm3 is
-   `PHYSICAL STANDBY` / `SUCCESS`.
+`http://192.168.70.131:8001/api/docs` → **POST `/deploy/sync-rebuild`** →
+`target` = `vm4` (and `force` = `true` for a full rebuild) → Execute → poll
+**GET `/deploy/status`**.
 
 ## Verification
 
 ```bash
-# from either host, as the oracle user
-dgmgrl sys/'<oracle_pwd>'@ORCL_S "SHOW CONFIGURATION VERBOSE"
+# VM3 (or whichever host is primary), as oracle
+dgmgrl / "show configuration"          # SUCCESS
+dgmgrl / "show database orcl_s"        # Intended State APPLY-ON, lags 0
 ```
-Expect the rebuilt database's entry to show `SUCCESS`, role
-`PHYSICAL STANDBY`, and `apply lag` at `0 seconds` in the detailed output.
+The primary must be untouched: same `max(incarnation#)` from
+`v$database_incarnation` and the same `v$instance.startup_time` before and
+after.
+
+## Live results (2026-12-06)
+
+Before the tests: marker table `system.sync_marker` (1 row) in the primary's
+PDB; primary `orcl_p` incarnation 2, opened 2026-12-05 06:21:35.
+
+| Test | Result |
+|---|---|
+| `target=vm3` while vm3 is the PRIMARY | ✅ refused in 20 s ("partner orcl_s is not an open primary (PHYSICAL STANDBY/MOUNTED)") |
+| `target=vm4`, healthy standby | ✅ **path NONE**, 20 s, `changed=0` |
+| Broker `APPLY-OFF` on orcl_s, then `target=vm4` | ✅ **path A**, 160 s: APPLY-ON via the primary's broker, waited for SUCCESS + MRP |
+| `SHUTDOWN ABORT` vm4 + delete all CDB datafiles, then `target=vm4` | ✅ **A → C** automatically (`rescued=1`): A failed with `ORA-16766: Redo Apply is stopped`, C wiped vm4's database and re-duplicated it; 520 s total (~2 min of it A's wait). After: 4 datafiles back, PHYSICAL STANDBY, MRP running, flashback YES, 4 THREAD 1 SRLs, `oracle-dg` enabled, broker SUCCESS |
+| Primary after all of the above | ✅ **untouched**: incarnation 2, same startup time, marker row intact |
+| **Reverse direction:** switchover → vm4 primary; `target=vm3&force=true`; switchover back | ✅ 60 s + **240 s (path C rebuilt vm3 as a standby of orcl_s)** + 60 s; vm3 primary again, flashback YES, marker row survived the round trip, SQL Developer DG1–DG4 OK, broker SUCCESS with 0 s lags |
+| Path B | delegates to `reinstate.yml`, proven live in the 2026-12-04 forced-failover drill (70 s) |
 
 ## What could still go wrong (learning notes)
 

@@ -225,6 +225,7 @@ db_total_memory_mb: 1536                        # SGA+PGA; minimum-resource lab 
 standby_redo_log_count: 4                       # primary's own log count + 1, standard DG sizing rule
 
 dg_config_name: "orcl_dg"
+standby_host: "vm4"                              # host the standby is built on (sync_rebuild.yml overrides it)
 rw_service_name: "{{ db_name }}_rw"                 # CDB service that runs only on the current primary (rw_service.yml)
 pdb_rw_service_name: "{{ oracle_pdb_name }}_rw"     # same, inside the PDB
 dg_protection_mode: "MaxPerformance"            # async, no dedicated network -- see design doc
@@ -942,7 +943,7 @@ before it has a database of its own.
 
 ```ini
 db_name={{ db_name }}
-db_unique_name={{ standby_db_unique_name }}
+db_unique_name={{ sb_db_unique_name }}
 control_files='{{ db_data_dir }}/{{ db_name }}/control01.ctl'
 audit_file_dest='{{ oracle_base }}/admin/{{ oracle_sid }}/adump'
 diagnostic_dest={{ oracle_base }}
@@ -962,10 +963,22 @@ pfile with a real spfile as part of duplication.
 # duplicate into. No database exists here yet -- just enough of an instance
 # for AUXILIARY connections to attach to.
 
+# Which host gets the standby, and which database it is copied from.
+# standby_host defaults to vm4 (the original build); sync_rebuild.yml sets it
+# to whichever host is being rebuilt, so this also works after a switchover
+# or failover (vm3 rebuilt as a standby of orcl_s). Each host keeps the
+# db_unique_name it OWNS (vm3 -> orcl_p, vm4 -> orcl_s) whatever its role.
+- name: Work out the standby host, its db_unique_name and the source database
+  set_fact:
+    sb_db_unique_name: "{{ (hostvars[standby_host].oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+    src_db_unique_name: "{{ (hostvars[standby_host].oracle_role == 'primary') | ternary(standby_db_unique_name, primary_db_unique_name) }}"
+    src_host: "{{ (groups['oracle_servers'] | difference([standby_host])) | first }}"
+  tags: [standby_prep, duplicate]
+
 - name: Check whether the standby has already been duplicated
   stat:
     path: "{{ oracle_home }}/dbs/spfile{{ oracle_sid }}.ora"
-  when: inventory_hostname == 'vm4'
+  when: inventory_hostname == standby_host
   register: standby_spfile_stat
   tags:
     - standby_prep
@@ -981,11 +994,11 @@ pfile with a real spfile as part of duplication.
     - "{{ oracle_base }}/admin"
     - "{{ oracle_base }}/admin/{{ oracle_sid }}"
     - "{{ oracle_base }}/admin/{{ oracle_sid }}/adump"
-    - "{{ oracle_base }}/admin/{{ standby_db_unique_name }}"
-    - "{{ oracle_base }}/admin/{{ standby_db_unique_name }}/adump"
+    - "{{ oracle_base }}/admin/{{ sb_db_unique_name }}"
+    - "{{ oracle_base }}/admin/{{ sb_db_unique_name }}/adump"
     - "{{ db_data_dir }}"
     - "{{ db_fra_dir }}"
-  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
   tags:
     - standby_prep
 
@@ -997,7 +1010,7 @@ pfile with a real spfile as part of duplication.
     group: "{{ oracle_group }}"
     mode: '0750'
     recurse: yes
-  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
   tags:
     - standby_prep
 
@@ -1008,18 +1021,31 @@ pfile with a real spfile as part of duplication.
     owner: "{{ oracle_user }}"
     group: "{{ oracle_group }}"
     mode: '0640'
-  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
   tags:
     - standby_prep
 
-- name: Copy the primary's password file onto the standby
+# Fetch it fresh from the CURRENT source each time: after a teardown the
+# controller relay is empty, and after a role change the source isn't vm3.
+- name: Fetch the source database's password file to the controller relay
+  fetch:
+    src: "{{ oracle_home }}/dbs/orapw{{ oracle_sid }}"
+    dest: "{{ local_cert_relay_dir }}/"
+    flat: yes
+  delegate_to: "{{ src_host }}"
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
+  tags:
+    - standby_prep
+    - relay
+
+- name: Copy the source's password file onto the standby
   copy:
     src: "{{ local_cert_relay_dir }}/orapw{{ oracle_sid }}"
     dest: "{{ oracle_home }}/dbs/orapw{{ oracle_sid }}"
     owner: "{{ oracle_user }}"
     group: "{{ oracle_group }}"
     mode: '0640'
-  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
   tags:
     - standby_prep
     - relay
@@ -1035,7 +1061,7 @@ pfile with a real spfile as part of duplication.
   environment:
     ORACLE_HOME: "{{ oracle_home }}"
     ORACLE_SID: "{{ oracle_sid }}"
-  when: inventory_hostname == 'vm4' and not standby_spfile_stat.stat.exists
+  when: inventory_hostname == standby_host and not standby_spfile_stat.stat.exists
   changed_when: true
   tags:
     - standby_prep
@@ -1044,14 +1070,14 @@ pfile with a real spfile as part of duplication.
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
-    {{ oracle_home }}/bin/sqlplus -s sys/'{{ oracle_pwd }}'@{{ standby_db_unique_name | upper }} as sysdba <<'EOF'
+    {{ oracle_home }}/bin/sqlplus -s sys/'{{ oracle_pwd }}'@{{ sb_db_unique_name | upper }} as sysdba <<'EOF'
     SELECT status FROM v$instance;
     EXIT;
     EOF
   environment:
     ORACLE_HOME: "{{ oracle_home }}"
   register: standby_tns_check
-  when: inventory_hostname == 'vm4'
+  when: inventory_hostname == standby_host
   changed_when: false
   failed_when: "'STARTED' not in standby_tns_check.stdout and 'MOUNTED' not in standby_tns_check.stdout and 'OPEN' not in standby_tns_check.stdout"
   tags:
@@ -1074,11 +1100,23 @@ sqlplus check failing cleanly first.
 # restore step and no controller relay for the database itself (unlike the
 # MSSQL build's striped-backup transfer).
 
+# Which host gets the standby, and which database it is copied from.
+# standby_host defaults to vm4 (the original build); sync_rebuild.yml sets it
+# to whichever host is being rebuilt, so this also works after a switchover
+# or failover (vm3 rebuilt as a standby of orcl_s). Each host keeps the
+# db_unique_name it OWNS (vm3 -> orcl_p, vm4 -> orcl_s) whatever its role.
+- name: Work out the standby host, its db_unique_name and the source database
+  set_fact:
+    sb_db_unique_name: "{{ (hostvars[standby_host].oracle_role == 'primary') | ternary(primary_db_unique_name, standby_db_unique_name) }}"
+    src_db_unique_name: "{{ (hostvars[standby_host].oracle_role == 'primary') | ternary(standby_db_unique_name, primary_db_unique_name) }}"
+    src_host: "{{ (groups['oracle_servers'] | difference([standby_host])) | first }}"
+  tags: [standby_prep, duplicate]
+
 - name: Check whether duplication has already completed
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
-    {{ oracle_home }}/bin/sqlplus -s sys/'{{ oracle_pwd }}'@{{ standby_db_unique_name | upper }} as sysdba <<'EOF'
+    {{ oracle_home }}/bin/sqlplus -s sys/'{{ oracle_pwd }}'@{{ sb_db_unique_name | upper }} as sysdba <<'EOF'
     SET HEADING OFF
     SELECT database_role FROM v$database;
     EXIT;
@@ -1086,7 +1124,7 @@ sqlplus check failing cleanly first.
   environment:
     ORACLE_HOME: "{{ oracle_home }}"
   register: standby_role_check
-  when: inventory_hostname == 'vm4'
+  when: inventory_hostname == standby_host
   changed_when: false
   failed_when: false
   tags:
@@ -1096,15 +1134,15 @@ sqlplus check failing cleanly first.
   become: yes
   become_user: "{{ oracle_user }}"
   shell: |
-    {{ oracle_home }}/bin/rman TARGET sys/'{{ oracle_pwd }}'@{{ primary_db_unique_name | upper }} \
-                    AUXILIARY sys/'{{ oracle_pwd }}'@{{ standby_db_unique_name | upper }} <<'EOF'
+    {{ oracle_home }}/bin/rman TARGET sys/'{{ oracle_pwd }}'@{{ src_db_unique_name | upper }} \
+                    AUXILIARY sys/'{{ oracle_pwd }}'@{{ sb_db_unique_name | upper }} <<'EOF'
     DUPLICATE TARGET DATABASE FOR STANDBY FROM ACTIVE DATABASE
     SPFILE
-      SET db_unique_name='{{ standby_db_unique_name }}'
-      SET fal_server='{{ primary_db_unique_name | upper }}'
+      SET db_unique_name='{{ sb_db_unique_name }}'
+      SET fal_server='{{ src_db_unique_name | upper }}'
       SET standby_file_management='AUTO'
       SET dg_broker_start='TRUE'
-      SET audit_file_dest='{{ oracle_base }}/admin/{{ standby_db_unique_name }}/adump'
+      SET audit_file_dest='{{ oracle_base }}/admin/{{ sb_db_unique_name }}/adump'
       SET control_files='{{ db_data_dir }}/{{ db_name }}/control01.ctl'
     NOFILENAMECHECK;
     EXIT;
@@ -1113,7 +1151,7 @@ sqlplus check failing cleanly first.
     ORACLE_HOME: "{{ oracle_home }}"
   register: duplicate_result
   # (was a quoted string -> always truthy -> duplicate re-ran on every rerun)
-  when: inventory_hostname == 'vm4' and 'PHYSICAL STANDBY' not in standby_role_check.stdout
+  when: inventory_hostname == standby_host and 'PHYSICAL STANDBY' not in standby_role_check.stdout
   changed_when: true
   tags:
     - duplicate
@@ -1129,7 +1167,7 @@ sqlplus check failing cleanly first.
   environment:
     ORACLE_HOME: "{{ oracle_home }}"
     ORACLE_SID: "{{ oracle_sid }}"
-  when: inventory_hostname == 'vm4' and duplicate_result is changed   # broker manages apply on reruns
+  when: inventory_hostname == standby_host and duplicate_result is changed   # broker manages apply on reruns
   changed_when: true
   tags:
     - duplicate
@@ -2196,6 +2234,11 @@ class AnsibleOracleDeployer:
     def deploy_reinstate(self, task_id: str, target: str) -> None:
         self._run_task(task_id, lambda: self.ansible.run_playbook("reinstate.yml", limit=target, extra_vars=self._build_extra_vars()))
 
+    def deploy_sync_rebuild(self, task_id: str, target: str, force: bool = False) -> None:
+        """Sync/rebuild ONE standby: restart apply -> reinstate -> full re-duplicate (escalates as needed)."""
+        extra = {**self._build_extra_vars(), "force_rebuild": bool(force)}
+        self._run_task(task_id, lambda: self.ansible.run_playbook("sync_rebuild.yml", limit=target, extra_vars=extra))
+
     def deploy_full_dg(self, task_id: str) -> None:
         self._run_task(task_id, self._run_full_dg_sequence)
 
@@ -2680,6 +2723,21 @@ async def deploy_reset_baseline(background_tasks: BackgroundTasks):
     task_id, body = _start_dr_task("reset-baseline", playbook="teardown.yml + uninstall.yml",
                                    message="Reset to bare VMs started (teardown + uninstall)", minutes=8)
     background_tasks.add_task(deployer.deploy_reset_baseline, task_id)
+    return body
+
+
+
+@router.post("/sync-rebuild")
+async def deploy_sync_rebuild(background_tasks: BackgroundTasks, target: str, force: bool = False):
+    """DR sync / standby rebuild of `target` (vm3 or vm4) from the current primary, escalating only
+    as far as needed: A restart redo apply -> B reinstate (flashback, after a failover) -> C wipe that
+    host's database and RMAN-duplicate it again. force=true goes straight to C.
+    Refuses if `target` is the live primary. The primary is never rebuilt (unlike /rewind)."""
+    logger.info(f"Received deployment request - Sync/rebuild {target} (force={force})")
+    task_id, body = _start_dr_task(f"sync-rebuild-{target}", playbook="sync_rebuild.yml", target=target,
+                                   message=f"Sync/rebuild of {target} started (force={force})", minutes=6)
+    background_tasks.add_task(deployer.deploy_sync_rebuild, task_id, target, force)
+    body["force"] = force
     return body
 ```
 
@@ -3391,6 +3449,18 @@ GitLab (source of truth) and GitHub (public mirror). Times are lab-local.
 | 49 | `POST /reset-baseline` #2: teardown idempotent (`changed=0`), uninstall 31 s. Verified bare: no Oracle RPMs/user/groups, no `/opt/oracle` mount, fstab clean, no extra swap, no `oracle-dg` units, `/tmp` 1777; **`/u01/stage/<rpm>` kept** (2.9 GB), API service kept | ✅ 60 s | n/a |
 | 50 | `POST /full-dg` **from bare VMs** | ✅ **98 min, no manual steps**: prep from bare (repos, bind mount, swapfile, preinstall, user) + RPM reinstall from /u01/stage ≈ 5 min, dbca ≈ 88 min (seed restore 1 h 14 min, slow host I/O), standby 120 s, dataguard 63 s, dr_prep 32 s. Verified: broker SUCCESS, no Insufficient SRLs, flashback YES both, auto-start enabled both, SQL Developer DG1–DG4 OK | n/a |
 
+### 2026-12-06: DR sync / standby rebuild (last DR use case)
+
+| # | What | Result / evidence | Commit |
+|---|---|---|---|
+| 51 | Gap analysis: `/reinstate` covers only "old primary after a failover, flashback still reaching back"; `/rewind` rebuilds the **primary** too. Missing: a standby-only rebuild. | | n/a |
+| 52 | Generalized `standby_prep.yml`/`duplicate_standby.yml` (`standby_host`, live source, password file fetched from the current source) + `sync_rebuild.yml` (NONE/A/B/C with block/rescue escalation) + `teardown_keep_broker` + `POST /deploy/sync-rebuild?target=&force=`. Tests 38. | | `87d4f8d` |
+| 53 | Safety: `target=vm3` (live primary) → refused in 20 s; `target=vm4` healthy → **path NONE** | ✅ | n/a |
+| 54 | Broker APPLY-OFF on orcl_s → **path A** (160 s) | ✅ | n/a |
+| 55 | vm4 aborted + CDB datafiles deleted → **A failed (ORA-16766) → C** rebuilt vm4 in the same call (520 s); primary verified untouched (same incarnation + startup time, marker row intact) | ✅ | n/a |
+| 56 | **Reverse direction**: switchover to vm4 → `sync-rebuild target=vm3 force=true` (**vm3 rebuilt as a standby of orcl_s**, 240 s) → switchover back; marker row survived; SQL Developer DG1–DG4 OK; broker SUCCESS, lags 0 | ✅ | n/a |
+| 57 | Docs: sync-rebuild guide rewritten from the real code + live results; this journal/lessons/tracker | | this commit |
+
 ## Current state snapshot (2026-12-04)
 
 | Item | VM3 `devops_VM3` 192.168.70.131 | VM4 `devops_VM4` 192.168.70.132 |
@@ -3624,6 +3694,30 @@ refer to "Bugs fixed" above.
   matched the **previous** run's failure lines and stopped at once. Match on
   the current run's PID or on lines after the start time.
 
+### DR sync / standby rebuild (2026-12-06)
+- **Know which tool fixes which break.** Stalled apply → restart apply.
+  Failed-over old primary with flashback → reinstate. Anything else (lost
+  files, flashback too short, archive gap, rebuilt VM) → re-duplicate
+  **that host only**. `/rewind` is a lab reset, not a standby fix: it
+  deletes the primary.
+- **Escalate automatically with `block`/`rescue`:** try the cheap path, and
+  on failure set the next path and continue in the same run. The user gets
+  one call that ends healthy, and the log says which path ran and why.
+- **Build the standby from the live topology, not a hardcoded host.** Each
+  host keeps the `db_unique_name` it owns (vm3 → `orcl_p`), but which one
+  is the source depends on the current roles. Fetch the password file from
+  the current source every time.
+- **Protect the live pair when wiping one member:** a stale old primary
+  still says `ROLE=PRIMARY` locally, so the single-host teardown must skip
+  `REMOVE CONFIGURATION` (`teardown_keep_broker`).
+- **RMAN DUPLICATE doesn't carry Flashback or the auto-start unit** to the
+  rebuilt standby. Re-run `dr_prep` and `autostart` afterwards.
+- **Prove "primary untouched" with facts:** same `max(incarnation#)` and
+  `startup_time` before and after, plus a marker row.
+- The broker can show **WARNING for a few seconds even after the switchover
+  task saw SUCCESS** (status refresh). Re-check before treating it as a
+  problem.
+
 ### Ansible
 - `include_role`/`include_tasks` + `--tags` is unreliable here, so add
   **dedicated playbooks** for partial runs (`prep.yml`) instead of tag
@@ -3688,7 +3782,7 @@ refer to "Bugs fixed" above.
 | 4 | Auto-start DB + listener (+ API) on reboot | ✅ done | `oracle-dg.service` (role-aware) both hosts, `oracle-dg-api.service` on VM3; verified by rebooting VM4 as primary and VM3 as standby |
 | 5 | Switchover/failover endpoints + live drill | ✅ done | switchover ×4, guard refusal, **forced failover (40 s) + reinstate (70 s) drill passed with zero data loss** |
 | 6 | Teardown / rewind / reset-baseline for the RPM install | ✅ done | level 1 `/teardown` + `/rewind`, level 2 `/reset-baseline`, rebuild via `/full-dg`; all run live 2026-12-05 |
-| 7 | Sync-rebuild of the standby only (keep the primary) | ☐ open | per `oracle-dataguard-sync-rebuild-implementation.md`; `/reinstate` + `/rewind` cover most cases today |
+| 7 | Sync-rebuild of the standby only (keep the primary) | ✅ done | `POST /deploy/sync-rebuild?target=&force=`: NONE/A/B/C, all paths live-tested both directions (2026-12-06) |
 | 8 | Flashback Database on both sides | ✅ done | `/dr-prep` 2026-12-04 |
 | 9 | Optional: Release Update (OPatch + datapatch) | ☐ idea | base 19.3 only today |
 | 10 | Optional: try MaxAvailability (SYNC) | ☐ idea | `dg_protection_mode` var |

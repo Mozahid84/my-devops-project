@@ -1,6 +1,6 @@
 # Session Handoff: DevOps DB labs (MSSQL AG + Oracle Data Guard)
 
-Last updated **2026-12-05**. Start here when picking the work up in a new
+Last updated **2026-12-06**. Start here when picking the work up in a new
 Claude Code session (any shell). Detailed history lives in the guides linked
 below. This file is the map.
 
@@ -42,7 +42,9 @@ automated.
 - Build: `POST /deploy/full-dg`, idempotent; it also rebuilds after a
   teardown.
 - DR: `/dr-prep`, `/switchover?target=`, `/failover?target=` (split-brain
-  guard), `/reinstate?target=`.
+  guard), `/reinstate?target=`, `/sync-rebuild?target=&force=` (standby-only
+  rebuild: restart apply → reinstate → re-duplicate that host; never touches
+  the primary).
 - Reverse path: `/teardown` (level 1), `/rewind`, `/reset-baseline`
   (level 2).
 - Read-only: `GET /rewind-plan`.
@@ -68,15 +70,16 @@ Decided by the user: no AG listener and no AWX work for now.
 | Consolidate the VMware snapshot on VM3/VM4 | Proven method: VM off → back up folder → `vmrun snapshot` + `vmrun deleteSnapshot` |
 | Delete `D:\VMware VMs\_backup_20261205\` | ~40 GB backup of VM1/VM2 taken before consolidation; remove once happy |
 | Reset the oracle OS password on VM3/VM4 | The level-2 reset recreated the user: `sudo passwd oracle` |
-| Optional | Oracle standby-only sync-rebuild endpoint; Fast-Start Failover observer; MSSQL readable secondary; Agent XPs on VM2 |
+| Optional | Fast-Start Failover observer; MSSQL readable secondary; Agent XPs on VM2 |
 
 ## Where the detail is
 
 | Topic | Doc |
 |---|---|
-| Oracle build: journal #1–50, snapshot, lessons, tracker, log reference, SQL Developer | `docs/guides/oracle-fastapi-build-from-scratch.md` |
+| Oracle build: journal #1–57, snapshot, lessons, tracker, log reference, SQL Developer | `docs/guides/oracle-fastapi-build-from-scratch.md` |
 | Oracle switchover/failover/reinstate + drill results | `docs/guides/oracle-dataguard-failover-implementation.md` |
 | Oracle teardown / rewind / reset-baseline | `docs/guides/oracle-rewind-and-teardown-implementation.md` |
+| Oracle DR sync / standby rebuild (paths NONE/A/B/C, live results) | `docs/guides/oracle-dataguard-sync-rebuild-implementation.md` |
 | MSSQL changes, operations, SSMS | `python-fastapi-mssql/CHANGELOG.md`, `python-fastapi-mssql/RUNBOOK.md` |
 | Repo conventions | `CLAUDE.md` |
 
