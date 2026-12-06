@@ -19,6 +19,9 @@ percona_xtrabackup_package: "percona-xtrabackup-84"
 mysql_root_password: "MySQLStr0ng!Passw0rd"   # override via .env MYSQL_ROOT_PASSWORD (the API passes it)
 mysql_repl_user: "repl"
 mysql_repl_password: "ReplStr0ng!Passw0rd"   # override via .env MYSQL_REPL_PASSWORD
+mysql_admin_user: "dba"                          # remote admin for MySQL Workbench etc. (root is localhost-only)
+mysql_admin_host: "192.168.70.%"                 # lab subnet only
+mysql_admin_password: "{{ mysql_root_password }}"
 
 mysql_port: 3306
 data_dir: "/var/lib/mysql"

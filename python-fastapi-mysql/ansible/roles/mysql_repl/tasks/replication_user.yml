@@ -13,3 +13,18 @@
   no_log: true
   when: inventory_hostname == repl_source_host
   tags: [replication_user]
+
+# root is localhost-only. Remote GUI tools (MySQL Workbench on the Windows
+# host) log in as this lab admin, limited to the lab subnet. Created on the
+# source; it replicates to the replica like any other DDL.
+- name: Create the remote lab admin user for GUI tools (idempotent)
+  shell: |
+    before=$(mysql -N -e "SELECT COUNT(*) FROM mysql.user WHERE user='{{ mysql_admin_user }}' AND host='{{ mysql_admin_host }}'")
+    mysql -e "CREATE USER IF NOT EXISTS '{{ mysql_admin_user }}'@'{{ mysql_admin_host }}' IDENTIFIED BY '{{ mysql_admin_password }}';
+              GRANT ALL PRIVILEGES ON *.* TO '{{ mysql_admin_user }}'@'{{ mysql_admin_host }}' WITH GRANT OPTION;"
+    [ "$before" = "0" ] && echo CREATED || true
+  register: admin_user
+  changed_when: "'CREATED' in admin_user.stdout"
+  no_log: true
+  when: inventory_hostname == repl_source_host
+  tags: [replication_user, admin_user]
