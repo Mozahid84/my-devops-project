@@ -20,8 +20,10 @@
 > A rerun is idempotent: the seed is skipped and `changed=0`. Every listing
 > in Parts 3–5 is the real code. The guide's first draft was written before
 > any run, and the live run corrected it in several places (see
-> [Changes from the original plan](#changes-from-the-original-plan)). The DR
-> guides (failover, sync-rebuild, rewind/teardown) are next.
+> [Changes from the original plan](#changes-from-the-original-plan)). Switchover / failover / rejoin / repl-status were built and drilled the
+> same day (journal #10–16,
+> [failover guide](mysql-replication-failover-implementation.md)).
+> Teardown/rewind is next.
 
 ## What you're building
 
@@ -461,6 +463,34 @@ passwords satisfy the default policy), so the component stays.
     state: enabled
   when: firewalld_status.stdout | trim == 'active'
   tags: [configure, firewall]
+
+# SSH key mesh for the seed stream: the SOURCE runs `ssh <replica>`, and after a
+# switchover/failover the source is vm6 -- so each host needs its own devops
+# key, authorized on the other (only vm5 -> vm6 existed; a reverse reseed
+# failed, found live 2026-12-06).
+- name: Ensure the devops user has an SSH key
+  become: yes
+  become_user: "{{ ansible_user }}"
+  shell: |
+    [ -f ~/.ssh/id_rsa ] && exit 0
+    mkdir -p ~/.ssh && chmod 700 ~/.ssh && ssh-keygen -q -t rsa -b 4096 -N '' -f ~/.ssh/id_rsa && echo CREATED
+  register: ssh_key
+  changed_when: "'CREATED' in ssh_key.stdout"
+  tags: [configure, ssh_mesh]
+
+- name: Read each host's public key
+  slurp:
+    src: "/home/{{ ansible_user }}/.ssh/id_rsa.pub"
+  register: ssh_pub
+  tags: [configure, ssh_mesh]
+
+- name: Authorize every host's key on every host
+  ansible.posix.authorized_key:
+    user: "{{ ansible_user }}"
+    key: "{{ hostvars[item].ssh_pub.content | b64decode }}"
+    state: present
+  loop: "{{ ansible_play_hosts_all }}"
+  tags: [configure, ssh_mesh]
 ```
 
 `/etc/my.cnf.d/lab-replication.cnf` is a dedicated file rather than
@@ -545,14 +575,17 @@ top rather than fighting the package for ownership of one file.
   tags: [backup, seed]
 
 - name: Stream a hot XtraBackup of the source into the replica's backup_dir
+  # set -e as well as pipefail: without -e the trailing `tail` made the task
+  # rc=0 even when ssh failed (vm6 had no key for vm5, found live 2026-12-06).
   shell: |
-    set -o pipefail
+    set -eo pipefail
     xtrabackup --defaults-extra-file=/root/.my.cnf --backup --stream=xbstream \
       --target-dir={{ backup_dir }} --datadir={{ data_dir }} 2>/tmp/xtrabackup_backup.log \
     | ssh -i /home/{{ ansible_user }}/.ssh/id_rsa -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
         {{ ansible_user }}@{{ hostvars[repl_replica_host].ansible_host }} \
         "sudo rm -rf {{ backup_dir }} && sudo install -d -o root -g root -m 0700 {{ backup_dir }} && sudo xbstream -x -C {{ backup_dir }}"
     tail -3 /tmp/xtrabackup_backup.log
+    grep -q 'completed OK!' /tmp/xtrabackup_backup.log
   args:
     executable: /bin/bash
   register: xb_stream
@@ -599,7 +632,8 @@ never wiped by a rerun.
 
 - name: Assert the backup's GTID position file is present
   assert:
-    that: [binlog_info_stat.stat.exists]
+    that:
+      - binlog_info_stat.stat.exists
     fail_msg: "{{ backup_dir }}/xtrabackup_binlog_info missing on {{ inventory_hostname }} -- the stream did not complete."
   when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   tags: [restore, seed]
@@ -636,9 +670,14 @@ never wiped by a rerun.
 # auto.cnf holds server_uuid; a replica must not share the source's UUID.
 # SELinux (enforcing): files written by xtrabackup as root don't get
 # mysqld_db_t on their own -- without restorecon mysqld can't read them.
-- name: Ownership, fresh server_uuid, SELinux labels
+# mysqld-auto.cnf (SET PERSIST values) lives in the datadir too, so the seed
+# copies the SOURCE's persisted settings -- including read_only=OFF. A reseed
+# from a source that had been promoted (SET PERSIST read_only=OFF) produced a
+# WRITABLE replica, i.e. two writable servers (found live 2026-12-06). Drop it;
+# the replica is fenced read-only right after it starts (below).
+- name: Ownership, fresh server_uuid, no inherited persisted settings, SELinux labels
   shell: |
-    rm -f {{ data_dir }}/auto.cnf
+    rm -f {{ data_dir }}/auto.cnf {{ data_dir }}/mysqld-auto.cnf
     chown -R mysql:mysql {{ data_dir }}
     chmod 0751 {{ data_dir }}
     restorecon -R {{ data_dir }}
@@ -678,6 +717,12 @@ never wiped by a rerun.
     mysql -N -e "SELECT CONCAT('gtid_executed=', @@gtid_executed, ' uuid=', @@server_uuid)"
   register: gtid_set
   when: inventory_hostname == repl_replica_host and (seed_needed | bool) and (captured_gtid_set.stdout | trim) != ''
+  changed_when: true
+  tags: [restore, seed]
+
+- name: Fence the restored replica read-only right after the GTID position is set (before anything can write)
+  shell: mysql -e "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;"
+  when: inventory_hostname == repl_replica_host and (seed_needed | bool)
   changed_when: true
   tags: [restore, seed]
 
@@ -721,6 +766,32 @@ missed, both needed on these VMs:
   register: repl_before
   changed_when: false
   when: inventory_hostname == repl_replica_host
+  tags: [replication]
+
+- name: Read both GTID sets
+  shell: mysql -N -e "SELECT REPLACE(@@gtid_executed, CHAR(10), '')"
+  register: rp_gtid
+  changed_when: false
+  tags: [replication]
+
+# A replica holding transactions its source never had must not just be pointed
+# at that source: replication starts fine, but the two are silently different.
+# (Found live 2026-12-06: /replication re-pointed a diverged vm5 and reported
+# success.) Same check as rejoin.yml; fix = reseed.
+- name: Errant transactions on the replica (in replica, not in source)
+  shell: mysql -N -e "SELECT GTID_SUBTRACT('{{ hostvars[repl_replica_host].rp_gtid.stdout | trim }}', '{{ hostvars[repl_source_host].rp_gtid.stdout | trim }}')"
+  register: rp_errant
+  changed_when: false
+  when: inventory_hostname == repl_source_host
+  tags: [replication]
+
+- name: Refuse to replicate into a diverged replica
+  fail:
+    msg: >-
+      {{ repl_replica_host }} has errant transactions its source {{ repl_source_host }} never received:
+      {{ hostvars[repl_source_host].rp_errant.stdout | trim }}. Reseed it: POST /deploy/backup?force_reseed=true
+  when: (hostvars[repl_source_host].rp_errant.stdout | trim) != ''
+  run_once: true
   tags: [replication]
 
 # caching_sha2_password (8.4 default) refuses a non-TLS login without the
@@ -914,6 +985,10 @@ requires.
       include_role:
         name: mysql_repl
         tasks_from: configure.yml
+    - name: Run topology tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: topology.yml
     - name: Run replication_user tasks
       include_role:
         name: mysql_repl
@@ -935,6 +1010,10 @@ and vm5 has a `repl` user granted `REPLICATION SLAVE`.
   gather_facts: no
 
   tasks:
+    - name: Run topology tasks (live direction, not the defaults)
+      include_role:
+        name: mysql_repl
+        tasks_from: topology.yml
     - name: Run backup tasks
       include_role:
         name: mysql_repl
@@ -960,6 +1039,10 @@ direction by overriding two variables.
   gather_facts: no
 
   tasks:
+    - name: Run topology tasks (live direction, not the defaults)
+      include_role:
+        name: mysql_repl
+        tasks_from: topology.yml
     - name: Run replication tasks
       include_role:
         name: mysql_repl
@@ -976,6 +1059,10 @@ direction by overriding two variables.
   gather_facts: no
 
   tasks:
+    - name: Run topology tasks (live direction, not the defaults)
+      include_role:
+        name: mysql_repl
+        tasks_from: topology.yml
     - name: Run validate tasks
       include_role:
         name: mysql_repl
@@ -1285,7 +1372,7 @@ class AnsibleMysqlDeployer:
 
     # Everything except validate changes vm5/vm6. A Swagger double-click sends
     # two requests ~1 s apart -- never run two mutating playbooks at once.
-    READ_ONLY_OPERATIONS = ("validate",)
+    READ_ONLY_OPERATIONS = ("validate", "repl-status")
 
     # The full build. Every step is idempotent (packages present, config
     # unchanged, seed skipped while the replica already replicates from the
@@ -1387,6 +1474,26 @@ class AnsibleMysqlDeployer:
 
     def _run_full_repl_sequence(self) -> Dict[str, object]:
         return self._run_steps(self.FULL_REPL_STEPS, {})
+
+    # ---------------- DR (mysql-replication-failover-implementation.md) ----------------
+    # target = the host that should END UP as the source (switchover/failover)
+    # or be brought back as a replica (rejoin). Direction-agnostic; the
+    # playbooks read the live topology, never assume vm5 is the source.
+
+    def deploy_repl_status(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("repl_status.yml", extra_vars=self._build_extra_vars()))
+
+    def deploy_switchover(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook(
+            "switchover.yml", extra_vars={**self._build_extra_vars(), "switchover_target": target}))
+
+    def deploy_failover(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook(
+            "failover.yml", extra_vars={**self._build_extra_vars(), "failover_target": target}))
+
+    def deploy_rejoin(self, task_id: str, target: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook(
+            "rejoin.yml", extra_vars={**self._build_extra_vars(), "rejoin_target": target}))
 
     # ---------------- info ----------------
 
@@ -1559,6 +1666,66 @@ async def get_target_hosts():
 async def ping_target_hosts():
     """TCP reachability of SSH (22) and MySQL (3306) on vm5/vm6."""
     return deployer.ping_hosts()
+
+
+
+# ---------------------------------------------------------------------------
+# DR -- switchover / failover / rejoin (docs/guides/mysql-replication-failover-implementation.md)
+# ---------------------------------------------------------------------------
+
+_TARGETS = ("vm5", "vm6")
+
+
+def _check_target(target: str) -> None:
+    if target not in _TARGETS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="target must be 'vm5' or 'vm6'")
+
+
+@router.post("/repl-status")
+async def deploy_repl_status(background_tasks: BackgroundTasks):
+    """Read-only snapshot: live topology, read-only flags, GTID sets, replica threads. Changes nothing."""
+    task_id, body = _start("repl-status", None, playbook="repl_status.yml", message="Replication status started", minutes=1)
+    background_tasks.add_task(deployer.deploy_repl_status, task_id)
+    return body
+
+
+@router.post("/switchover")
+async def deploy_switchover(background_tasks: BackgroundTasks, target: str):
+    """PLANNED role swap so `target` (vm5 or vm6) becomes the source -- zero data loss.
+    Locks the old source, waits until the target has applied its exact GTID set, promotes the
+    target, re-points the old source as a replica (TLS, auto-position) and validates.
+    Switch back = the same call with the other target."""
+    _check_target(target)
+    logger.info(f"Received deployment request - Switchover to {target}")
+    task_id, body = _start(f"switchover-{target}", None, playbook="switchover.yml",
+                           message=f"Switchover to {target} started", minutes=2, target=target)
+    background_tasks.add_task(deployer.deploy_switchover, task_id, target)
+    return body
+
+
+@router.post("/failover")
+async def deploy_failover(background_tasks: BackgroundTasks, target: str):
+    """FORCED promotion of `target` when the current source is DOWN. Refuses if the old source
+    still answers as writable (split-brain guard). Unshipped transactions on the old source are
+    lost. Afterwards bring the old source back with /rejoin -- never just start it."""
+    _check_target(target)
+    logger.info(f"Received deployment request - Failover to {target}")
+    task_id, body = _start(f"failover-{target}", None, playbook="failover.yml",
+                           message=f"Failover to {target} started", minutes=2, target=target)
+    background_tasks.add_task(deployer.deploy_failover, task_id, target)
+    return body
+
+
+@router.post("/rejoin")
+async def deploy_rejoin(background_tasks: BackgroundTasks, target: str):
+    """Fence `target` (read-only) and bring it back as a replica of the current source, if it has
+    no errant transactions; otherwise it stays fenced and you reseed with /backup?force_reseed=true."""
+    _check_target(target)
+    logger.info(f"Received deployment request - Rejoin {target}")
+    task_id, body = _start(f"rejoin-{target}", None, playbook="rejoin.yml",
+                           message=f"Rejoin of {target} started", minutes=2, target=target)
+    background_tasks.add_task(deployer.deploy_rejoin, task_id, target)
+    return body
 ```
 
 Four write endpoints — `install`, `backup`, `replication`, plus the
@@ -1773,6 +1940,9 @@ Teardown/rewind/reset-baseline:
 | No end-to-end check | `validate.yml` / `POST /deploy/validate`: marker row source → replica, GTID/lag/read-only asserts |
 | No remote access for GUI tools | `dba@'192.168.70.%'` (created on the source, replicated) for MySQL Workbench; root stays localhost-only |
 | Hand-started uvicorn | `mysql-api.service` + SELinux `bin_t` for the venv + firewalld 8002 |
+| Switchover/failover (separate guide) built here too | `topology.yml` (live source detection, split-brain refusal) runs first in site/backup/replication/validate; `switchover`/`failover`/`rejoin`/`repl-status` endpoints. See [`mysql-replication-failover-implementation.md`](mysql-replication-failover-implementation.md) |
+| Seed stream only vm5 → vm6 | SSH key **mesh** (each host's devops key on every host), so a reseed also works vm6 → vm5; stream fails loudly (`set -eo pipefail`, `completed OK!`) |
+| Restore keeps the datadir's config files | Also deletes `mysqld-auto.cnf` (the source's SET PERSIST values) and fences the replica read-only |
 | App layer from the plan | Ported from `python-fastapi-oracle-dg`: atomic 409 guard, failed status on rc≠0, masking, `logs/latest?source=ansible`, `ansible-playbook` found beside the venv's python |
 
 ## Build journal
@@ -1790,8 +1960,15 @@ Teardown/rewind/reset-baseline:
 | 7 | `full-repl` #3: **success in 180 s** (site 148 s, seed 13 s, replication 2 s, validate 1 s). Verified independently: 8.4.10 both, server_id 1/2 and different UUIDs, **identical `gtid_executed`**, IO/SQL Yes, lag 0, `Source_SSL_Allowed: Yes`, `Auto_Position: 1`, replica `super_read_only=1`, `mysqld` enabled, datadir `mysqld_db_t` | ✅ | n/a |
 | 8 | Rerun: 40 s, **seed skipped**; one leftover "changed" (backup dir owner flip-flop, mysql vs root) fixed → `site.yml` `changed=0` on both | ✅ idempotent | `f71f86f` |
 | 9 | `dba@'192.168.70.%'` for MySQL Workbench; tested from Windows: both servers over **TLS 1.3**, VM5 writable, VM6 read-only | ✅ | `3158368` |
+| 10 | Built switchover / failover / rejoin / repl-status + `topology.yml` (details in the failover guide). The parse-all-YAML test caught a flow-list `that: [x in groups['…']]` before the first run. 18 tests | ✅ | `b56ab0c` |
+| 11 | `repl-status` detected vm5 as the source; `failover?target=vm6` with vm5 healthy was **refused** (split-brain guard) | ✅ | n/a |
+| 12 | `switchover?target=vm6` (~20 s): vm6 writable, vm5 replica over TLS, lag 0, same GTIDs. `full-repl` afterwards **kept vm6 as the source** (topology). Switched back to vm5 | ✅ | n/a |
+| 13 | Drill: 2 markers, `SIGKILL` + `stop` mysqld on vm5, `failover?target=vm6`: 7/7 rows on vm6, last marker included. Restarted vm5 came back **writable**, and `repl-status` refused with split-brain. `rejoin?target=vm5` fenced it and re-pointed it at vm6 | ✅ | n/a |
+| 14 | Errant write on vm5, then `rejoin`: **refused** (errant GTID `…:24`). The reseed vm6 → vm5 **silently streamed nothing** (no vm6 → vm5 SSH key; rc 0 because `pipefail` without `-e`); the next assert caught it. `/replication` then re-pointed the diverged vm5 and **reported success**. Fixed: stream fails loudly, SSH key mesh, errant-GTID guard in `replication.yml` (20 tests) | ❌ → fixed | `5a1ad8a` |
+| 15 | Reverse reseed worked, **but vm5 came back writable**: `mysqld-auto.cnf` was copied from the promoted vm6. Split-brain refusal on the next step. Fixed: restore removes `mysqld-auto.cnf` and fences the replica (21 tests) | ❌ → fixed | `961686e` |
+| 16 | Rejoin vm5, reverse reseed again (stayed read-only), replication, `switchover?target=vm5`, `validate`: vm5 source `0/0`, vm6 `1/1`, 11 rows both, errant row gone, identical GTIDs, TLS, lag 0 | ✅ | n/a |
 
-## Current state snapshot (2026-12-06)
+## Current state snapshot (2026-12-06, after the DR drill)
 
 | Item | VM5 `devops_VM5` 192.168.70.133 | VM6 `devops_VM6` 192.168.70.134 |
 |---|---|---|
@@ -1799,6 +1976,8 @@ Teardown/rewind/reset-baseline:
 | MySQL / XtraBackup | 8.4.10 / 8.4.0-8 | 8.4.10 / 8.4.0-8 |
 | server_id / read-only | 1 / `read_only=0` | 2 / `super_read_only=1` |
 | Replication | — | GTID auto-position from 192.168.70.133, TLS, lag 0 |
+| server_uuid | `cded676f…` (new: reseeded from vm6 in the drill) | `9d5b68e3…` |
+| DR endpoints | `switchover` / `failover` / `rejoin` / `repl-status` live-tested both directions | |
 | Services | `mysqld` enabled, `mysql-api.service` :8002 | `mysqld` enabled |
 | SELinux / firewall | enforcing / 3306, 8002 | enforcing / 3306 |
 | Config | `/etc/my.cnf.d/lab-replication.cnf`, root creds `/root/.my.cnf` (0600) | same |
@@ -1833,15 +2012,36 @@ Teardown/rewind/reset-baseline:
   `mysql`, `mysqladmin` and XtraBackup.
 - **Two tasks that both "own" a path must agree on owner and mode**, or every
   rerun reports changed (the backup dir).
+- **Detect the topology; don't trust inventory defaults.** After a switchover,
+  "vm5 is the source" is wrong. Every playbook reads the live servers
+  (writable and not a replica = source) and refuses on two writable servers.
+- **Switchover = lock, then exact GTID wait** (`WAIT_FOR_EXECUTED_GTID_SET` on
+  the old source's final set), not `Seconds_Behind_Source=0`. Use `rescue` to
+  unlock if the promotion never happened.
+- **A failed source comes back writable** (`read_only=0` is persisted). Never
+  just start it: `/rejoin` fences it first, then checks for errant GTIDs.
+- **`GTID_SUBTRACT(replica, source)` must be empty before *any* re-point.**
+  Replication starts fine on diverged data and reports success.
+- **`mysqld-auto.cnf` lives in the datadir**, so a physical seed carries the
+  source's `SET PERSIST` values (`read_only=OFF`). Delete it with `auto.cnf`.
+- **`set -o pipefail` alone doesn't fail a multi-line `shell:`**; the last
+  command's exit code wins. Use `set -eo pipefail` and assert on the tool's
+  own success line (`completed OK!`).
+- **Direction-agnostic code needs direction-agnostic plumbing.** The seed
+  stream runs `ssh <replica>` *from the source*, so every host needs a key
+  for every other host (key mesh), not just controller → vm6.
+- **Drill with real crashes:** `systemctl kill -s SIGKILL mysqld` then
+  `systemctl stop` (otherwise `Restart=on-failure` brings it back), and
+  write markers right before the crash to measure data loss.
 
 ## Open items / tracker
 
 | # | Item | Status |
 |---|---|---|
-| 1 | Switchover / failover endpoints (per `mysql-replication-failover-implementation.md`) | ☐ next |
-| 2 | Sync-rebuild (reseed a replica / rebuild an old primary with XtraBackup) per `mysql-replication-sync-rebuild-implementation.md` | ☐ |
+| 1 | Switchover / failover / rejoin / repl-status (per `mysql-replication-failover-implementation.md`) | ✅ 2026-12-06, drill passed both directions (`b56ab0c`, `5a1ad8a`, `961686e`) |
+| 2 | Sync-rebuild per `mysql-replication-sync-rebuild-implementation.md` | ◐ mostly covered: `/rejoin` (clean case) + `/backup?force_reseed=true` (diverged case, works in both directions). Left: decide whether a single `/sync-rebuild` endpoint (rejoin, else reseed) is still wanted |
 | 3 | Teardown / rewind / reset-baseline per `mysql-rewind-and-teardown-implementation.md` | ☐ |
-| 4 | MySQL Workbench connections on the Windows host (user installed Workbench) | ☐ add 2 connections (steps below) |
+| 4 | MySQL Workbench connections on the Windows host (Workbench 26.10) | ☐ user adds 2 connections (26.10 steps below) |
 | 5 | Optional: 4 GB RAM like the other VMs (user chose to keep 3 GB) | — |
 
 ## MySQL Workbench (Windows host)
@@ -1849,11 +2049,22 @@ Teardown/rewind/reset-baseline:
 The remote login is **`dba`** (password = `MYSQL_ROOT_PASSWORD` from `.env`),
 allowed from `192.168.70.%`, with TLS available.
 
-In MySQL Workbench → **MySQL Connections ⊕**:
-- **Connection Name** `VM5 source (192.168.70.133)`, Hostname
-  `192.168.70.133`, Port `3306`, Username `dba` → Store in Vault… (optional)
-  → Test Connection → OK.
-- The same for `VM6 replica (192.168.70.134)`.
+MySQL Workbench **26.10** has a new home screen, so the old "MySQL
+Connections ⊕" tile is gone. Workbench ships no connections of its own, so
+add them once:
+1. On the home screen, click **+** next to **Database Connections**.
+2. Fill in:
+   - **Caption** `VM5 (192.168.70.133)`
+   - **Host** `192.168.70.133`
+   - **Port** `3306`
+   - **User** `dba`
+
+   Enter the password when asked, optionally storing it. Then Test
+   Connection → Save.
+3. Do the same for `VM6 (192.168.70.134)`.
+
+Don't name the connections "source" and "replica": the roles swap with
+`/switchover`. The writable one (`SELECT @@read_only` = 0) is the source.
 
 Server → **Server Status** shows the version and buffer pool. On VM6, run
 `SHOW REPLICA STATUS` in a query tab. VM6 is `super_read_only`, so writes

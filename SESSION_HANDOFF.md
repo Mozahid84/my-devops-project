@@ -69,8 +69,11 @@ Decided by the user: no AG listener and no AWX work for now.
 live-tested. `POST /deploy/full-repl` runs site → XtraBackup seed (streamed)
 → GTID replication over TLS → validate. It's idempotent. Steps:
 `/install`, `/backup?force_reseed=`, `/replication`, `/validate`. Remote
-admin `dba` for MySQL Workbench (connections still to add). DR
-(switchover/failover, sync-rebuild, teardown/rewind) is next.
+admin `dba` for MySQL Workbench (connections still to add). **DR is built and
+drilled**: `/repl-status`, `/switchover?target=`, `/failover?target=` (split-brain
+guard), `/rejoin?target=` (fence + errant-GTID check; else `/backup?force_reseed=true`).
+Every playbook detects the live source, so the source may be vm6. Check `/repl-status` first.
+Teardown/rewind/reset-baseline is next.
 
 ## Open items
 
@@ -79,7 +82,7 @@ admin `dba` for MySQL Workbench (connections still to add). DR
 | Consolidate the VMware snapshot on VM3/VM4 | Proven method: VM off → back up folder → `vmrun snapshot` + `vmrun deleteSnapshot` |
 | Delete `D:\VMware VMs\_backup_20261205\` | ~40 GB backup of VM1/VM2 taken before consolidation; remove once happy |
 | Reset the oracle OS password on VM3/VM4 | The level-2 reset recreated the user: `sudo passwd oracle` |
-| MySQL DR: switchover/failover, sync-rebuild, teardown/rewind/reset-baseline | Next; per the existing `docs/guides/mysql-*-implementation.md` |
+| MySQL teardown/rewind/reset-baseline | Next; per `docs/guides/mysql-rewind-and-teardown-implementation.md`. Switchover/failover/rejoin done 2026-12-06; sync-rebuild mostly covered by rejoin + force_reseed |
 | MySQL Workbench connections | Add VM5/VM6 as user `dba` (steps in the MySQL guide) |
 | Optional | Fast-Start Failover observer; MSSQL readable secondary; Agent XPs on VM2 |
 
@@ -92,6 +95,7 @@ admin `dba` for MySQL Workbench (connections still to add). DR
 | Oracle teardown / rewind / reset-baseline | `docs/guides/oracle-rewind-and-teardown-implementation.md` |
 | Oracle DR sync / standby rebuild (paths NONE/A/B/C, live results) | `docs/guides/oracle-dataguard-sync-rebuild-implementation.md` |
 | MySQL build: journal, changes from plan, snapshot, lessons, tracker, logs, Workbench | `docs/guides/mysql-fastapi-build-from-scratch.md` |
+| MySQL DR: switchover/failover/rejoin design, code, drill results | `docs/guides/mysql-replication-failover-implementation.md` |
 | MSSQL changes, operations, SSMS | `python-fastapi-mssql/CHANGELOG.md`, `python-fastapi-mssql/RUNBOOK.md` |
 | Repo conventions | `CLAUDE.md` |
 
