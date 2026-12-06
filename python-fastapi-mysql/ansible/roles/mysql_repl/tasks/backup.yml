@@ -35,14 +35,17 @@
   tags: [backup, seed]
 
 - name: Stream a hot XtraBackup of the source into the replica's backup_dir
+  # set -e as well as pipefail: without -e the trailing `tail` made the task
+  # rc=0 even when ssh failed (vm6 had no key for vm5, found live 2026-12-06).
   shell: |
-    set -o pipefail
+    set -eo pipefail
     xtrabackup --defaults-extra-file=/root/.my.cnf --backup --stream=xbstream \
       --target-dir={{ backup_dir }} --datadir={{ data_dir }} 2>/tmp/xtrabackup_backup.log \
     | ssh -i /home/{{ ansible_user }}/.ssh/id_rsa -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
         {{ ansible_user }}@{{ hostvars[repl_replica_host].ansible_host }} \
         "sudo rm -rf {{ backup_dir }} && sudo install -d -o root -g root -m 0700 {{ backup_dir }} && sudo xbstream -x -C {{ backup_dir }}"
     tail -3 /tmp/xtrabackup_backup.log
+    grep -q 'completed OK!' /tmp/xtrabackup_backup.log
   args:
     executable: /bin/bash
   register: xb_stream

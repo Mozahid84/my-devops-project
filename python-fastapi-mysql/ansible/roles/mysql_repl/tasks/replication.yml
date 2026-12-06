@@ -20,6 +20,32 @@
   when: inventory_hostname == repl_replica_host
   tags: [replication]
 
+- name: Read both GTID sets
+  shell: mysql -N -e "SELECT REPLACE(@@gtid_executed, CHAR(10), '')"
+  register: rp_gtid
+  changed_when: false
+  tags: [replication]
+
+# A replica holding transactions its source never had must not just be pointed
+# at that source: replication starts fine, but the two are silently different.
+# (Found live 2026-12-06: /replication re-pointed a diverged vm5 and reported
+# success.) Same check as rejoin.yml; fix = reseed.
+- name: Errant transactions on the replica (in replica, not in source)
+  shell: mysql -N -e "SELECT GTID_SUBTRACT('{{ hostvars[repl_replica_host].rp_gtid.stdout | trim }}', '{{ hostvars[repl_source_host].rp_gtid.stdout | trim }}')"
+  register: rp_errant
+  changed_when: false
+  when: inventory_hostname == repl_source_host
+  tags: [replication]
+
+- name: Refuse to replicate into a diverged replica
+  fail:
+    msg: >-
+      {{ repl_replica_host }} has errant transactions its source {{ repl_source_host }} never received:
+      {{ hostvars[repl_source_host].rp_errant.stdout | trim }}. Reseed it: POST /deploy/backup?force_reseed=true
+  when: (hostvars[repl_source_host].rp_errant.stdout | trim) != ''
+  run_once: true
+  tags: [replication]
+
 # caching_sha2_password (8.4 default) refuses a non-TLS login without the
 # source's RSA key: SOURCE_SSL=1 uses the server's auto-generated certs,
 # GET_SOURCE_PUBLIC_KEY=1 covers the RSA-key exchange path as well.

@@ -151,3 +151,21 @@ def test_build_playbooks_detect_live_topology():
 
     for p in ("site.yml", "backup.yml", "replication.yml", "validate.yml"):
         assert "tasks_from: topology.yml" in Path(f"ansible/playbooks/{p}").read_text(), p
+
+
+def test_seed_stream_fails_loudly_and_works_in_both_directions():
+    """set -e + pipefail (a trailing `tail` hid a failed ssh), XtraBackup's own 'completed OK!',
+    and an SSH key mesh so the stream also works when vm6 is the source."""
+    from pathlib import Path
+
+    backup = Path("ansible/roles/mysql_repl/tasks/backup.yml").read_text()
+    assert "set -eo pipefail" in backup and "completed OK!" in backup
+    assert "authorized_key" in Path("ansible/roles/mysql_repl/tasks/configure.yml").read_text()
+
+
+def test_replication_refuses_a_diverged_replica():
+    from pathlib import Path
+
+    text = Path("ansible/roles/mysql_repl/tasks/replication.yml").read_text()
+    assert "GTID_SUBTRACT" in text and "Refuse to replicate into a diverged replica" in text
+    assert text.index("GTID_SUBTRACT") < text.index("CHANGE REPLICATION SOURCE")

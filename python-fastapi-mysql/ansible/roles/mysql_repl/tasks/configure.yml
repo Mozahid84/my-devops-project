@@ -84,3 +84,31 @@
     state: enabled
   when: firewalld_status.stdout | trim == 'active'
   tags: [configure, firewall]
+
+# SSH key mesh for the seed stream: the SOURCE runs `ssh <replica>`, and after a
+# switchover/failover the source is vm6 -- so each host needs its own devops
+# key, authorized on the other (only vm5 -> vm6 existed; a reverse reseed
+# failed, found live 2026-12-06).
+- name: Ensure the devops user has an SSH key
+  become: yes
+  become_user: "{{ ansible_user }}"
+  shell: |
+    [ -f ~/.ssh/id_rsa ] && exit 0
+    mkdir -p ~/.ssh && chmod 700 ~/.ssh && ssh-keygen -q -t rsa -b 4096 -N '' -f ~/.ssh/id_rsa && echo CREATED
+  register: ssh_key
+  changed_when: "'CREATED' in ssh_key.stdout"
+  tags: [configure, ssh_mesh]
+
+- name: Read each host's public key
+  slurp:
+    src: "/home/{{ ansible_user }}/.ssh/id_rsa.pub"
+  register: ssh_pub
+  tags: [configure, ssh_mesh]
+
+- name: Authorize every host's key on every host
+  ansible.posix.authorized_key:
+    user: "{{ ansible_user }}"
+    key: "{{ hostvars[item].ssh_pub.content | b64decode }}"
+    state: present
+  loop: "{{ ansible_play_hosts_all }}"
+  tags: [configure, ssh_mesh]
