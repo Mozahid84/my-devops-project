@@ -39,6 +39,29 @@
     disable_gpg_check: yes
   tags: [install, repo]
 
+# The current repo package (mysql84-community-release-el8-3) enables MySQL
+# **9.7 LTS** by default and ships the 8.4 LTS repo with enabled=0, so
+# "mysql-community-server-8.4.10" was "No package ... available" on the first
+# live run (2026-12-06). Enable exactly the 8.4 server + tools repos and
+# disable every other MySQL server/tools channel, whatever the repo package's
+# default happens to be.
+- name: Enable only the MySQL 8.4 LTS server/tools repos
+  shell: |
+    changed=0
+    for r in $(grep -ho '^\[mysql[^]]*\]' /etc/yum.repos.d/mysql-community*.repo | tr -d '[]' \
+               | grep -v -E 'debuginfo|source|connectors'); do
+      want=0
+      for w in {{ mysql_yum_repos | join(' ') }}; do [ "$r" = "$w" ] && want=1; done
+      on=$(dnf -q repolist --enabled "$r" 2>/dev/null | grep -c "^$r " || true)
+      if [ "$want" = 1 ] && [ "$on" = 0 ]; then dnf config-manager -q --set-enabled "$r"; changed=1; fi
+      if [ "$want" = 0 ] && [ "$on" != 0 ]; then dnf config-manager -q --set-disabled "$r"; changed=1; fi
+    done
+    [ "$changed" = 1 ] && echo CHANGED || true
+    dnf -q repolist --enabled | grep -E '^mysql' | awk '{print $1}' | tr '\n' ' '
+  register: mysql_repos
+  changed_when: "'CHANGED' in mysql_repos.stdout"
+  tags: [install, repo]
+
 - name: Install the Percona repository package
   dnf:
     name: "{{ percona_repo_rpm_url }}"

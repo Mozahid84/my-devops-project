@@ -2,11 +2,16 @@
 # Default variables for the embedded MySQL replication role.
 # Verified against the live repos on 2026-12-06 (the guide's 8.0-release +
 # subrepo-switch and "pxb-innovation-lts" guesses were wrong):
-#   repo.mysql.com: mysql84-community-release-el8-3 enables mysql-8.4-lts-community
+#   repo.mysql.com: mysql84-community-release-el8-3 (enables 9.7 LTS by default!)
 #   repo.percona.com: percona-xtrabackup-84 (8.4.0-x) lives in the pxb-84-lts channel
 
 mysql_version: "8.4.10"
 mysql_repo_rpm_url: "https://repo.mysql.com/mysql84-community-release-el8-3.noarch.rpm"
+# ...but that package enables MySQL 9.7 LTS by default (found live): install.yml
+# enables exactly these repos and disables every other server/tools channel.
+mysql_yum_repos:
+  - mysql-8.4-lts-community
+  - mysql-tools-8.4-lts-community
 percona_repo_rpm_url: "https://repo.percona.com/yum/percona-release-latest.noarch.rpm"
 percona_channel: "pxb-84-lts"
 percona_xtrabackup_package: "percona-xtrabackup-84"
