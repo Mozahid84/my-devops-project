@@ -160,6 +160,13 @@ class AnsibleMysqlDeployer:
         self._run_task(task_id, lambda: self.ansible.run_playbook(
             "rejoin.yml", extra_vars={**self._build_extra_vars(), "rejoin_target": target}))
 
+    def deploy_sync_rebuild(self, task_id: str, target: str, force_reseed: bool = False) -> None:
+        # rebuild_force_reseed, not force_reseed: an extra-var named force_reseed
+        # would beat the playbook's own include vars for the reseed step.
+        self._run_task(task_id, lambda: self.ansible.run_playbook(
+            "sync_rebuild.yml", extra_vars={**self._build_extra_vars(), "rebuild_target": target,
+                                            "rebuild_force_reseed": bool(force_reseed)}))
+
     # ---------------- info ----------------
 
     def get_hosts(self) -> Dict:

@@ -1,0 +1,12 @@
+---
+# Both hosts; -e rebuild_target=vm5|vm6 [rebuild_force_reseed=true] (the API passes them).
+- name: "DR sync/rebuild: resync or reseed rebuild_target as a replica of the current source"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run sync_rebuild tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: sync_rebuild.yml

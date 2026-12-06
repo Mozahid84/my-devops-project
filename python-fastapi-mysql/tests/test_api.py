@@ -113,7 +113,7 @@ def test_every_ansible_yaml_file_parses():
         yaml.safe_load(open(f, encoding="utf-8"))
 
 
-@pytest.mark.parametrize("path", ["/api/v1/deploy/switchover", "/api/v1/deploy/failover", "/api/v1/deploy/rejoin"])
+@pytest.mark.parametrize("path", ["/api/v1/deploy/switchover", "/api/v1/deploy/failover", "/api/v1/deploy/rejoin", "/api/v1/deploy/sync-rebuild"])
 def test_dr_rejects_bad_target(client, path):
     assert client.post(path, params={"target": "vm1"}).status_code == 400
 
@@ -122,6 +122,7 @@ def test_dr_rejects_bad_target(client, path):
     ("/api/v1/deploy/switchover", "switchover.yml", "switchover_target"),
     ("/api/v1/deploy/failover", "failover.yml", "failover_target"),
     ("/api/v1/deploy/rejoin", "rejoin.yml", "rejoin_target"),
+    ("/api/v1/deploy/sync-rebuild", "sync_rebuild.yml", "rebuild_target"),
 ])
 def test_dr_passes_target_as_extra_var(client, monkeypatch, path, playbook, var):
     """MySQL DR acts on BOTH hosts (no broker), so target goes in as an extra-var, not --limit."""
@@ -179,3 +180,25 @@ def test_restore_does_not_inherit_the_sources_persisted_read_only_off():
     text = Path("ansible/roles/mysql_repl/tasks/restore.yml").read_text()
     assert "mysqld-auto.cnf" in text
     assert text.index("Set gtid_purged") < text.index("Fence the restored replica")
+
+
+def test_sync_rebuild_force_reseed_uses_its_own_var_name(client, monkeypatch):
+    """force_reseed as an extra-var would override the playbook's include vars -> rebuild_force_reseed."""
+    from app.routes import deploy as r
+
+    calls = []
+    monkeypatch.setattr(r.deployer, "_history", [])
+    monkeypatch.setattr(r.deployer.ansible, "run_playbook", lambda name, **kw: calls.append((name, kw)) or {"success": True, "playbook": name})
+    assert client.post("/api/v1/deploy/sync-rebuild", params={"target": "vm5", "force_reseed": "true"}).status_code == 200
+    ev = calls[0][1]["extra_vars"]
+    assert ev["rebuild_force_reseed"] is True and "force_reseed" not in ev
+
+
+def test_sync_rebuild_covers_every_path():
+    from pathlib import Path
+
+    text = Path("ansible/roles/mysql_repl/tasks/sync_rebuild.yml").read_text()
+    for needle in ("NONE: already in sync", "A: pointed at the source", "B: not replicating", "errant GTIDs",
+                   "purged binlogs", "SQL thread error", "will not start", "rb_escalated", "include_tasks: backup.yml"):
+        assert needle in text, needle
+    assert "topology.yml" not in text.split("---", 1)[1].split("- name:", 1)[1]

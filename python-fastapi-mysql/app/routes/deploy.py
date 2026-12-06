@@ -174,3 +174,18 @@ async def deploy_rejoin(background_tasks: BackgroundTasks, target: str):
                            message=f"Rejoin of {target} started", minutes=2, target=target)
     background_tasks.add_task(deployer.deploy_rejoin, task_id, target)
     return body
+
+
+@router.post("/sync-rebuild")
+async def deploy_sync_rebuild(background_tasks: BackgroundTasks, target: str, force_reseed: bool = False):
+    """DR sync/rebuild: make `target` an in-sync replica of the current source with the cheapest SAFE repair.
+    NONE already in sync | A threads stopped -> START REPLICA | B not replicating (e.g. old primary after a
+    failover) -> fence + re-point, no data copied | C XtraBackup reseed when the target has errant GTIDs, the
+    source purged binlogs it needs, the SQL thread hit data drift, mysqld won't start, or force_reseed=true.
+    A/B escalate to C automatically if they fail. Ends with validate."""
+    _check_target(target)
+    logger.info(f"Received deployment request - Sync/rebuild {target} (force_reseed={force_reseed})")
+    task_id, body = _start(f"sync-rebuild-{target}", None, playbook="sync_rebuild.yml",
+                           message=f"Sync/rebuild of {target} started", minutes=5, target=target, force_reseed=force_reseed)
+    background_tasks.add_task(deployer.deploy_sync_rebuild, task_id, target, force_reseed)
+    return body

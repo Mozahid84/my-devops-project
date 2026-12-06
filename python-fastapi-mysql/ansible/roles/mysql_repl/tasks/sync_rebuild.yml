@@ -1,0 +1,220 @@
+---
+# DR sync / rebuild: bring rebuild_target back as a healthy, in-sync replica
+# of the current source using the CHEAPEST SAFE repair. Runs on both hosts;
+# rebuild_target (extra-var) = the broken / stale host, the other host must be
+# the live source (writable, not a replica).
+#
+# Decision (MySQL-native, from GTID sets and replica status -- no guessing):
+#   NONE  target already replicates from the source, both threads running
+#   A     still pointed at the source, threads stopped, no errors   -> START REPLICA
+#   B     not replicating from the source (old primary after a      -> fence + CHANGE REPLICATION
+#         failover, RESET REPLICA ALL, pointed elsewhere)              SOURCE (no data copied)
+#   C     reseed with XtraBackup source -> target when ANY of:
+#           - rebuild_force_reseed=true
+#           - target mysqld won't start (broken datadir)
+#           - errant GTIDs:  GTID_SUBTRACT(target, source) <> ''   (target has commits the source lacks)
+#           - purged gap:    GTID_SUBTRACT(source.gtid_purged, target) <> ''
+#                            (source no longer has the binlogs the target needs -> auto-position fails, 1236)
+#           - SQL thread error (data drift GTIDs can't see, e.g. 1032 row not found)
+#           - IO error 1236/13114 (source can't serve the binlog)
+#         and as an ESCALATION when A or B fails at run time (rescue).
+# Every path ends with validate.yml (marker row source -> target).
+#
+# Deliberately NOT topology.yml: that refuses on split-brain, and fixing a
+# stale writable old primary is exactly what this is for -- the caller names it.
+
+- name: Require rebuild_target
+  assert:
+    that:
+      - rebuild_target is defined
+      - "rebuild_target in groups['mysql_servers']"
+    fail_msg: "Pass -e rebuild_target=vm5|vm6 (the host to resync/rebuild as a replica)."
+  run_once: true
+  tags: [sync_rebuild]
+
+- name: Name the source
+  set_fact:
+    rb_source: "{{ (groups['mysql_servers'] | difference([rebuild_target])) | first }}"
+  tags: [sync_rebuild]
+
+- name: The source must be up, writable and not a replica
+  shell: |
+    mysql -N -e "SELECT CONCAT('RO=', @@read_only + @@super_read_only)"
+    echo "REPLICA_ROWS=$(mysql -e 'SHOW REPLICA STATUS\G' | grep -c Source_Host)"
+    mysql -N -e "SELECT CONCAT('EXEC=', REPLACE(@@gtid_executed, CHAR(10), ''))"
+    mysql -N -e "SELECT CONCAT('PURGED=', REPLACE(@@gtid_purged, CHAR(10), ''))"
+  register: rb_sstate
+  changed_when: false
+  failed_when: rb_sstate.rc != 0 or 'RO=0' not in rb_sstate.stdout or 'REPLICA_ROWS=0' not in rb_sstate.stdout
+  when: inventory_hostname == rb_source
+  tags: [sync_rebuild]
+
+# A stopped (crashed, or stopped after a failover) target is started so it can
+# be inspected; if it won't start, that is itself the answer (path C).
+- name: Start mysqld on the target if it is down
+  shell: |
+    systemctl is-active --quiet mysqld || timeout 150 systemctl start mysqld || true
+    systemctl is-active mysqld || true
+  register: rb_start
+  changed_when: false
+  when: inventory_hostname == rebuild_target
+  tags: [sync_rebuild]
+
+- name: Fence the target read-only straight away (no writes while it is being repaired)
+  shell: |
+    mysql -N -e "SELECT 1" >/dev/null 2>&1 || { echo DOWN; exit 0; }
+    if [ "$(mysql -N -e 'SELECT @@super_read_only')" != "1" ]; then
+      mysql -e "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;" && echo FENCED
+    fi
+  register: rb_fence
+  changed_when: "'FENCED' in rb_fence.stdout"
+  when: inventory_hostname == rebuild_target
+  tags: [sync_rebuild]
+
+- name: Target state
+  shell: |
+    if ! mysql -N -e "SELECT 1" >/dev/null 2>&1; then echo "UP=no"; exit 0; fi
+    echo "UP=yes"
+    mysql -N -e "SELECT CONCAT('EXEC=', REPLACE(@@gtid_executed, CHAR(10), ''))"
+    mysql -e "SHOW REPLICA STATUS\G" | awk -F': ' '/^ *(Source_Host|Replica_IO_Running|Replica_SQL_Running|Last_IO_Errno|Last_SQL_Errno|Last_SQL_Error):/{sub(/^ +/, "", $1); print $1 "=" $2}'
+  register: rb_tstate
+  changed_when: false
+  when: inventory_hostname == rebuild_target
+  tags: [sync_rebuild]
+
+- name: Parse the target state (key=value lines -> dict)
+  set_fact:
+    rb_t: >-
+      {%- set d = {} -%}{%- for l in rb_tstate.stdout_lines if '=' in l -%}{%- set _ = d.update({l.split('=', 1)[0]: l.split('=', 1)[1]}) -%}{%- endfor -%}{{ d }}
+  when: inventory_hostname == rebuild_target
+  tags: [sync_rebuild]
+
+- name: Parse the source state
+  set_fact:
+    rb_s: >-
+      {%- set d = {} -%}{%- for l in rb_sstate.stdout_lines if '=' in l -%}{%- set _ = d.update({l.split('=', 1)[0]: l.split('=', 1)[1]}) -%}{%- endfor -%}{{ d }}
+  when: inventory_hostname == rb_source
+  tags: [sync_rebuild]
+
+- name: GTID comparison on the source (errant on target / purged gap)
+  shell: |
+    mysql -N -e "SELECT CONCAT('ERRANT=', GTID_SUBTRACT('{{ hostvars[rebuild_target].rb_t.EXEC }}', '{{ rb_s.EXEC }}'))"
+    mysql -N -e "SELECT CONCAT('MISSING=', GTID_SUBTRACT('{{ rb_s.PURGED }}', '{{ hostvars[rebuild_target].rb_t.EXEC }}'))"
+  register: rb_cmp
+  changed_when: false
+  when: inventory_hostname == rb_source and hostvars[rebuild_target].rb_t.UP == 'yes'
+  tags: [sync_rebuild]
+
+- name: Parse the comparison
+  set_fact:
+    rb_c: >-
+      {%- set d = {} -%}{%- for l in rb_cmp.stdout_lines if '=' in l -%}{%- set _ = d.update({l.split('=', 1)[0]: l.split('=', 1)[1]}) -%}{%- endfor -%}{{ d }}
+  when: inventory_hostname == rb_source and rb_cmp.stdout_lines is defined
+  tags: [sync_rebuild]
+
+- name: Decide the repair path
+  set_fact:
+    rb_path: >-
+      {%- set t = hostvars[rebuild_target].rb_t -%}
+      {%- set c = hostvars[rb_source].rb_c | default({}) -%}
+      {%- set errant = c.ERRANT | default('') -%}
+      {%- set missing = c.MISSING | default('') -%}
+      {%- set src = t.Source_Host | default('') -%}
+      {%- set io = t.Replica_IO_Running | default('') -%}
+      {%- set sql = t.Replica_SQL_Running | default('') -%}
+      {%- set io_errno = t.Last_IO_Errno | default('0') -%}
+      {%- set sql_errno = t.Last_SQL_Errno | default('0') -%}
+      {%- if rebuild_force_reseed | default(false) | bool -%}C: forced (rebuild_force_reseed=true)
+      {%- elif t.UP != 'yes' -%}C: target mysqld will not start (systemd: {{ hostvars[rebuild_target].rb_start.stdout_lines | last | default('?') }})
+      {%- elif errant -%}C: errant GTIDs on the target: {{ errant }}
+      {%- elif missing -%}C: source has purged binlogs the target still needs: {{ missing }}
+      {%- elif sql_errno not in ['', '0'] -%}C: SQL thread error {{ sql_errno }} (data drift: {{ t.Last_SQL_Error | default('') | truncate(120) }})
+      {%- elif io_errno in ['1236', '13114'] -%}C: source cannot serve the binlog (IO error {{ io_errno }})
+      {%- elif src == hostvars[rb_source].ansible_host and io == 'Yes' and sql == 'Yes' -%}NONE: already in sync
+      {%- elif src == hostvars[rb_source].ansible_host -%}A: pointed at the source, threads stopped (IO={{ io }} SQL={{ sql }})
+      {%- else -%}B: not replicating from {{ rb_source }} (source_host='{{ src }}')
+      {%- endif -%}
+  tags: [sync_rebuild]
+
+- name: Show the decision
+  debug:
+    msg: "sync-rebuild {{ rebuild_target }} <- {{ rb_source }}: PATH {{ rb_path }}"
+  run_once: true
+  tags: [sync_rebuild]
+
+# ---- A / B: no data movement; on failure escalate to C ---------------------
+- name: Path A/B (reconnect without copying data)
+  block:
+    - name: Path A -- restart the replica threads
+      shell: mysql -e "START REPLICA;"
+      when: inventory_hostname == rebuild_target and rb_path.startswith('A')
+      changed_when: true
+
+    - name: Path A/B -- (re)point at the source, read-only, wait for both threads
+      include_tasks: replication.yml
+      vars:
+        repl_source_host: "{{ rb_source }}"
+        repl_replica_host: "{{ rebuild_target }}"
+      when: rb_path[0] in ['A', 'B']
+  rescue:
+    - name: Reconnect failed -- escalate to a reseed
+      set_fact:
+        rb_escalated: true
+  tags: [sync_rebuild]
+
+- name: Final decision (C, or escalated from A/B)
+  set_fact:
+    rb_reseed: >-
+      {{ rb_path.startswith('C')
+         or (ansible_play_hosts_all | map('extract', hostvars) | selectattr('rb_escalated', 'defined') | list | length > 0) }}
+  tags: [sync_rebuild]
+
+- name: Show escalation
+  debug:
+    msg: "Path {{ rb_path[0] }} failed at run time -> ESCALATING to C (XtraBackup reseed {{ rb_source }} -> {{ rebuild_target }})"
+  when: rb_reseed | bool and not rb_path.startswith('C')
+  run_once: true
+  tags: [sync_rebuild]
+
+# ---- C: XtraBackup reseed, source -> target (same tasks as /backup) --------
+- name: Path C -- stream a fresh XtraBackup of the source into the target
+  include_tasks: backup.yml
+  vars:
+    repl_source_host: "{{ rb_source }}"
+    repl_replica_host: "{{ rebuild_target }}"
+    force_reseed: true
+  when: rb_reseed | bool
+  tags: [sync_rebuild]
+
+- name: Path C -- prepare, restore, gtid_purged, fence
+  include_tasks: restore.yml
+  vars:
+    repl_source_host: "{{ rb_source }}"
+    repl_replica_host: "{{ rebuild_target }}"
+    force_reseed: true
+  when: rb_reseed | bool
+  tags: [sync_rebuild]
+
+- name: Path C -- start replication
+  include_tasks: replication.yml
+  vars:
+    repl_source_host: "{{ rb_source }}"
+    repl_replica_host: "{{ rebuild_target }}"
+  when: rb_reseed | bool
+  tags: [sync_rebuild]
+
+# ---- every path -----------------------------------------------------------
+- name: Verify end to end
+  include_tasks: validate.yml
+  vars:
+    repl_source_host: "{{ rb_source }}"
+    repl_replica_host: "{{ rebuild_target }}"
+  tags: [sync_rebuild]
+
+- name: Display result
+  debug:
+    msg: >-
+      sync-rebuild complete: {{ rebuild_target }} is an in-sync replica of {{ rb_source }}.
+      Path {{ 'C (escalated from ' ~ rb_path[0] ~ ')' if (rb_reseed | bool and not rb_path.startswith('C')) else rb_path }}
+  run_once: true
+  tags: [sync_rebuild]
