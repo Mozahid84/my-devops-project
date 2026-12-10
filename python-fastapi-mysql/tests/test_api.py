@@ -220,3 +220,55 @@ def test_restore_refuses_a_stale_backup_and_consumes_it():
     assert "hostvars[repl_source_host].xb_stream is succeeded" in text
     assert text.index("Refuse to restore a backup") < text.index("Prepare the backup")
     assert "Empty the consumed backup" in text
+
+
+
+def test_rewind_plan_is_static_and_lists_three_endpoints(client):
+    r = client.get("/api/v1/deploy/rewind-plan")
+    assert r.status_code == 200
+    body = r.json()
+    assert {"teardown", "rewind", "reset_baseline"} <= set(body)
+    assert body["rewind"]["playbooks"][0] == "teardown.yml" and body["rewind"]["playbooks"][-1] == "validate.yml"
+
+
+@pytest.mark.parametrize("path,playbooks", [
+    ("/api/v1/deploy/teardown", ["teardown.yml"]),
+    ("/api/v1/deploy/reset-baseline", ["uninstall.yml"]),
+    ("/api/v1/deploy/rewind", ["teardown.yml", "site.yml", "backup.yml", "replication.yml", "validate.yml"]),
+])
+def test_reverse_path_runs_the_right_playbooks(client, monkeypatch, path, playbooks):
+    from app.routes import deploy as r
+
+    calls = []
+    monkeypatch.setattr(r.deployer, "_history", [])
+    monkeypatch.setattr(r.deployer.ansible, "run_playbook", lambda name, **kw: calls.append(name) or {"success": True, "playbook": name})
+    assert client.post(path).status_code == 200
+    assert calls == playbooks
+
+
+def test_rewind_stops_when_teardown_fails(client, monkeypatch):
+    from app.routes import deploy as r
+
+    calls = []
+    monkeypatch.setattr(r.deployer, "_history", [])
+    monkeypatch.setattr(r.deployer.ansible, "run_playbook",
+                        lambda name, **kw: calls.append(name) or {"success": name != "teardown.yml", "playbook": name})
+    client.post("/api/v1/deploy/rewind")
+    assert calls == ["teardown.yml"] and r.deployer._history[-1]["status"] == "failed"
+
+
+def test_topology_ignores_writable_servers_without_the_repl_account():
+    """A fresh/torn-down pair = two writable non-replicas; that is a fresh build, not split-brain."""
+    from pathlib import Path
+
+    text = Path("ansible/roles/mysql_repl/tasks/topology.yml").read_text()
+    assert "REPL=[1-9]" in text
+
+
+def test_teardown_and_uninstall_keep_passwords_off_command_lines():
+    from pathlib import Path
+
+    td = Path("ansible/roles/mysql_repl/tasks/teardown.yml").read_text()
+    assert "TMP_PW" in td and "no_log: true" in td and "RESET BINARY LOGS AND GTIDS" in td
+    un = Path("ansible/roles/mysql_repl/tasks/uninstall.yml").read_text()
+    assert "/root/.my.cnf" in un and "userdel mysql" in un

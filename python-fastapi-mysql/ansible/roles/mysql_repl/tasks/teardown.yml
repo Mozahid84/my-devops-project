@@ -1,0 +1,110 @@
+---
+# LEVEL 1 teardown: both servers back to "MySQL freshly installed and
+# secured" -- no replication, no lab data, no lab users, empty GTID history.
+# Rebuild: POST /deploy/full-repl (or /rewind = this + full-repl).
+#
+# Symmetric on purpose (the plan wiped only vm6): after switchovers, failovers
+# and reseeds either host may be the source, have extra server UUIDs in its
+# GTID history, persisted read_only flags (mysqld-auto.cnf) and the lab users.
+# Re-initialising BOTH datadirs is the only way back to a known state.
+#
+# Re-initialisation uses the RPM's own first-start path (mysqld_pre_systemd
+# runs mysqld --initialize when the datadir is empty and logs a temporary
+# root password to log-error), so the result matches a fresh install --
+# including the validate_password component. The root password is then set
+# back to mysql_root_password, so /root/.my.cnf keeps working.
+#
+# KEEPS: packages + repos, /etc/my.cnf.d/lab-replication.cnf, firewalld 3306,
+# log files, the SSH key mesh, /root/.my.cnf, the API service.
+
+- name: Stop replication if this server is a replica (ignore if mysqld is down)
+  shell: mysql -e "STOP REPLICA;" 2>/dev/null || true
+  changed_when: false
+  tags: [teardown]
+
+- name: Stop mysqld
+  systemd:
+    name: mysqld
+    state: stopped
+  tags: [teardown]
+
+- name: Wipe the datadir (data, users, GTID history, binlogs, persisted settings)
+  shell: find {{ data_dir }} -mindepth 1 -delete
+  changed_when: true
+  tags: [teardown]
+
+- name: Empty the XtraBackup workspace and its log
+  shell: |
+    find {{ backup_dir }} -mindepth 1 -delete 2>/dev/null || true
+    rm -f /tmp/xtrabackup_backup.log
+  changed_when: true
+  tags: [teardown]
+
+- name: Remember how many temporary-password lines the error log already has
+  shell: grep -c 'temporary password' {{ log_dir }}/mysqld.log 2>/dev/null || true
+  register: td_pw_lines_before
+  changed_when: false
+  tags: [teardown]
+
+- name: Start mysqld (the RPM's pre-start script initialises the empty datadir)
+  systemd:
+    name: mysqld
+    state: started
+  tags: [teardown]
+
+- name: Wait for MySQL to listen
+  wait_for:
+    port: "{{ mysql_port }}"
+    timeout: 180
+  tags: [teardown]
+
+- name: Read the NEW temporary root password
+  shell: |
+    n=$(grep -c 'temporary password' {{ log_dir }}/mysqld.log || true)
+    [ "${n:-0}" -gt "{{ td_pw_lines_before.stdout | default('0', true) | int }}" ] || { echo "no new temporary password in {{ log_dir }}/mysqld.log" >&2; exit 1; }
+    grep 'temporary password' {{ log_dir }}/mysqld.log | tail -1 | sed 's/.*root@localhost: //'
+  register: td_temp_pw
+  changed_when: false
+  no_log: true
+  tags: [teardown]
+
+- name: Set the root password back to mysql_root_password (keeps /root/.my.cnf valid)
+  shell: |
+    mysql --no-defaults --connect-expired-password -u root -p"$TMP_PW" \
+      -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ mysql_root_password }}';"
+  environment:
+    TMP_PW: "{{ td_temp_pw.stdout }}"
+  no_log: true
+  changed_when: true
+  tags: [teardown]
+
+# ALTER USER is binlogged with this server's UUID; clear it so both servers
+# start with an EMPTY gtid_executed, exactly like a pre-replication install.
+- name: Clear the GTID history created by the bootstrap
+  shell: mysql -e "RESET BINARY LOGS AND GTIDS;"
+  changed_when: true
+  tags: [teardown]
+
+- name: Show the torn-down state
+  shell: |
+    mysql -N -e "SELECT CONCAT('version=', VERSION(), ' server_uuid=', @@server_uuid, ' read_only=', @@read_only, '/', @@super_read_only, ' gtid_executed=[', @@gtid_executed, ']')"
+    mysql -N -e "SELECT CONCAT('schemas=', GROUP_CONCAT(schema_name)) FROM information_schema.schemata"
+    mysql -N -e "SELECT CONCAT('users=', GROUP_CONCAT(CONCAT(user, '@', host))) FROM mysql.user"
+    echo "replica_config_rows=$(mysql -e 'SHOW REPLICA STATUS\G' | grep -c Source_Host)"
+  register: td_state
+  changed_when: false
+  tags: [teardown]
+
+- name: Display
+  debug:
+    msg: "{{ inventory_hostname }}: {{ td_state.stdout_lines }}"
+  tags: [teardown]
+
+- name: Assert a clean, independent server
+  assert:
+    that:
+      - "'gtid_executed=[]' in td_state.stdout"
+      - "'labdb' not in td_state.stdout"
+      - "'replica_config_rows=0' in td_state.stdout"
+      - "'read_only=0/0' in td_state.stdout"
+  tags: [teardown]

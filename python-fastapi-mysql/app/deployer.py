@@ -167,6 +167,64 @@ class AnsibleMysqlDeployer:
             "sync_rebuild.yml", extra_vars={**self._build_extra_vars(), "rebuild_target": target,
                                             "rebuild_force_reseed": bool(force_reseed)}))
 
+    # ---------------- reverse path (mysql-rewind-and-teardown-implementation.md) ----------------
+    # Two levels, like python-fastapi-oracle-dg / -mssql:
+    #   1 /teardown        both servers re-initialised, MySQL stays installed
+    #     /rewind          teardown + the full-repl steps
+    #   2 /reset-baseline  uninstall: MySQL + XtraBackup removed (a superset of teardown)
+
+    def get_rewind_plan(self) -> Dict[str, object]:
+        """Static description of the reverse path (not a dry-run)."""
+        return {
+            "note": "Describes what each endpoint does; not a live dry-run.",
+            "teardown": {
+                "level": 1,
+                "endpoint": "POST /api/v1/deploy/teardown",
+                "playbooks": ["teardown.yml"],
+                "removes": [
+                    "Replication on whichever host is the replica (config, relay logs)",
+                    "Both datadirs wiped and re-initialised by the RPM's first-start script: "
+                    "labdb, repl and dba users, binlogs, GTID history (gtid_executed empty), "
+                    "persisted settings (read_only), server_uuid (new)",
+                    "XtraBackup workspace (/backup/xtrabackup contents) and /tmp/xtrabackup_backup.log",
+                ],
+                "keeps": ["MySQL 8.4.10 + XtraBackup packages and repos", "lab config /etc/my.cnf.d/lab-replication.cnf",
+                          "root password (re-set, so /root/.my.cnf still works)", "firewalld 3306", "error logs",
+                          "SSH key mesh", "API service"],
+                "note": "MySQL Workbench can't log in as dba until the rebuild recreates it.",
+            },
+            "rewind": {
+                "level": "1 + rebuild",
+                "endpoint": "POST /api/v1/deploy/rewind",
+                "playbooks": ["teardown.yml"] + [p for _, p in self.FULL_REPL_STEPS],
+                "note": "Rebuild = the same steps as POST /deploy/full-repl; vm5 becomes the source again.",
+            },
+            "reset_baseline": {
+                "level": 2,
+                "endpoint": "POST /api/v1/deploy/reset-baseline",
+                "playbooks": ["uninstall.yml"],
+                "removes": [
+                    "Everything teardown removes, plus:",
+                    "mysql-community-* 8.4.10, percona-xtrabackup-84, mysql84-community-release, percona-release",
+                    "MySQL/Percona repo files; AppStream mysql module reset",
+                    "/var/lib/mysql, /var/log/mysql, /backup/xtrabackup, /etc/my.cnf(.d), /root/.my.cnf, /var/log/mysqld.log",
+                    "mysql OS user + group, firewalld 3306",
+                ],
+                "keeps": ["CentOS vault repo edits", "rsync, policycoreutils-python-utils", "SSH key mesh",
+                          "the API service on VM5 (venv, mysql-api.service, :8002)"],
+                "then": "POST /api/v1/deploy/full-repl rebuilds from bare",
+            },
+        }
+
+    def deploy_teardown(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("teardown.yml", extra_vars=self._build_extra_vars()))
+
+    def deploy_rewind(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self._run_steps((("teardown", "teardown.yml"),) + self.FULL_REPL_STEPS, {}))
+
+    def deploy_reset_baseline(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("uninstall.yml", extra_vars=self._build_extra_vars()))
+
     # ---------------- info ----------------
 
     def get_hosts(self) -> Dict:

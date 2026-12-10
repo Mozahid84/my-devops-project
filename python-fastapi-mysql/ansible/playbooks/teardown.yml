@@ -1,0 +1,11 @@
+---
+- name: "LEVEL 1 teardown: both servers re-initialised (no replication, data, lab users or GTID history); MySQL stays installed"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run teardown tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: teardown.yml

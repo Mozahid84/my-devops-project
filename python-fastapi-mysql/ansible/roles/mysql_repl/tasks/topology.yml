@@ -5,8 +5,12 @@
 # full-repl/backup/replication/site run would quietly re-point everything
 # back to vm5 and break the topology.
 #
-# Source = the one server that is writable (read_only=0) and is not itself a
-# replica. Rules:
+# Source = the one server that is writable (read_only=0), is not itself a
+# replica, and holds the replication account (i.e. has actually been a source:
+# replication_user.yml creates it on the source only, and it reaches a replica
+# only through the seed). A freshly installed or torn-down pair has two
+# writable servers WITHOUT it -- that is a fresh build, not split-brain
+# (found 2026-12-10: /teardown -> /full-repl would otherwise refuse). Rules:
 #   - MySQL not installed/answering on either host -> keep the defaults (fresh build)
 #   - exactly one writable non-replica           -> that's the source
 #   - two writable servers                         -> FAIL (split-brain: fence one first)
@@ -19,7 +23,8 @@
     if ! mysql -N -e "SELECT 1" >/dev/null 2>&1; then echo "STATE=down"; exit 0; fi
     ro=$(mysql -N -e "SELECT @@read_only + @@super_read_only")
     src=$(mysql -e "SHOW REPLICA STATUS\G" | awk -F': ' '/ Source_Host:/{print $2}')
-    echo "STATE=up RO=${ro} SOURCE=${src:-none}"
+    repl=$(mysql -N -e "SELECT COUNT(*) FROM mysql.user WHERE user='{{ mysql_repl_user }}'")
+    echo "STATE=up RO=${ro} SOURCE=${src:-none} REPL=${repl}"
   register: topo_probe
   changed_when: false
   tags: [always, topology]
@@ -28,7 +33,7 @@
   set_fact:
     topo_sources: >-
       {{ ansible_play_hosts_all | map('extract', hostvars)
-         | selectattr('topo_probe.stdout', 'search', 'STATE=up RO=0 SOURCE=none')
+         | selectattr('topo_probe.stdout', 'search', 'STATE=up RO=0 SOURCE=none REPL=[1-9]')
          | map(attribute='inventory_hostname') | list }}
     topo_up: >-
       {{ ansible_play_hosts_all | map('extract', hostvars)

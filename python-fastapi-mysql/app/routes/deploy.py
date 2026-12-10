@@ -189,3 +189,46 @@ async def deploy_sync_rebuild(background_tasks: BackgroundTasks, target: str, fo
                            message=f"Sync/rebuild of {target} started", minutes=5, target=target, force_reseed=force_reseed)
     background_tasks.add_task(deployer.deploy_sync_rebuild, task_id, target, force_reseed)
     return body
+
+
+
+# ---------------------------------------------------------------------------
+# Reverse path -- two levels (docs/guides/mysql-rewind-and-teardown-implementation.md)
+# ---------------------------------------------------------------------------
+
+@router.get("/rewind-plan")
+async def get_rewind_plan():
+    """What /teardown, /rewind and /reset-baseline remove and keep (static, read-only)."""
+    return deployer.get_rewind_plan()
+
+
+@router.post("/teardown")
+async def deploy_teardown(background_tasks: BackgroundTasks):
+    """LEVEL 1: both servers re-initialised -- no replication, lab data, lab users or GTID history.
+    MySQL stays installed and root keeps its password. Rebuild: /full-repl."""
+    logger.info("Received deployment request - Teardown (level 1)")
+    task_id, body = _start("teardown", None, playbook="teardown.yml",
+                           message="Teardown started (both servers re-initialised)", minutes=2)
+    background_tasks.add_task(deployer.deploy_teardown, task_id)
+    return body
+
+
+@router.post("/rewind")
+async def deploy_rewind(background_tasks: BackgroundTasks):
+    """LEVEL 1 + rebuild: teardown, then the /full-repl steps (site, backup, replication, validate)."""
+    logger.info("Received deployment request - Rewind (teardown + full-repl)")
+    task_id, body = _start("rewind", None, playbook="teardown.yml + full-repl steps",
+                           message="Rewind started: teardown, then rebuild via the full-repl steps", minutes=5)
+    background_tasks.add_task(deployer.deploy_rewind, task_id)
+    return body
+
+
+@router.post("/reset-baseline")
+async def deploy_reset_baseline(background_tasks: BackgroundTasks):
+    """LEVEL 2: MySQL + XtraBackup uninstalled, both VMs back to pre-install (the API on VM5 stays).
+    Does not rebuild: call /full-repl afterwards."""
+    logger.info("Received deployment request - Reset baseline (level 2)")
+    task_id, body = _start("reset-baseline", None, playbook="uninstall.yml",
+                           message="Reset to bare VMs started (uninstall)", minutes=3)
+    background_tasks.add_task(deployer.deploy_reset_baseline, task_id)
+    return body

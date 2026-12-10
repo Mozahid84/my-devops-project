@@ -1,0 +1,11 @@
+---
+- name: "LEVEL 2 reset-baseline: MySQL + XtraBackup removed, VMs back to pre-install"
+  hosts: mysql_servers
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Run uninstall tasks
+      include_role:
+        name: mysql_repl
+        tasks_from: uninstall.yml

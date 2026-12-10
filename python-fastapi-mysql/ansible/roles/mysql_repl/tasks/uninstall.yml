@@ -1,0 +1,100 @@
+---
+# LEVEL 2 (reset-baseline): MySQL and XtraBackup completely removed, the VM
+# back to its pre-install state. A superset of teardown.yml (the datadir goes
+# with everything else), so teardown is not run first.
+# Rebuild: POST /deploy/full-repl.
+#
+# KEEPS (generic VM prep, re-applied idempotently by install.yml anyway):
+# CentOS vault repo edits, rsync + policycoreutils-python-utils, the devops
+# SSH key mesh, and on VM5 the API service (venv, mysql-api.service, :8002).
+
+- name: Stop and disable mysqld (ignore if not installed)
+  shell: |
+    systemctl stop mysqld 2>/dev/null || true
+    systemctl disable mysqld 2>/dev/null || true
+  changed_when: false
+  tags: [uninstall]
+
+- name: Remove MySQL Community, Percona XtraBackup and both repo packages
+  shell: |
+    pkgs=$(rpm -qa 'mysql-community-*' '{{ percona_xtrabackup_package }}' 'mysql84-community-release' 'percona-release' | tr '\n' ' ')
+    if [ -n "$pkgs" ]; then dnf -y -q remove $pkgs >/dev/null && echo "REMOVED $pkgs"; fi
+  register: un_pkgs
+  changed_when: "'REMOVED' in un_pkgs.stdout"
+  tags: [uninstall]
+
+- name: Remove repo files the repo packages don't own (percona-release enable-only, config-manager edits)
+  shell: |
+    ls /etc/yum.repos.d/percona-*.repo /etc/yum.repos.d/mysql-community*.repo* 2>/dev/null | xargs -r rm -fv
+  register: un_repos
+  changed_when: un_repos.stdout != ''
+  tags: [uninstall]
+
+- name: Reset the AppStream mysql module (install.yml disables it again)
+  shell: |
+    if dnf -q module list --disabled mysql 2>/dev/null | grep -q '^mysql'; then dnf -y -q module reset mysql && echo RESET; fi
+  register: un_module
+  changed_when: "'RESET' in un_module.stdout"
+  tags: [uninstall]
+
+- name: Remove data, logs, backups, config and credentials
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ data_dir }}"
+    - "{{ log_dir }}"
+    - "{{ backup_dir }}"
+    - /etc/my.cnf.d
+    - /etc/my.cnf
+    - /etc/my.cnf.rpmsave
+    - /root/.my.cnf
+    - /var/log/mysqld.log
+    - /var/log/mysqld.log.rpmsave
+    - /var/lib/mysql-files
+    - /var/lib/mysql-keyring
+    - /run/mysqld
+    - /tmp/xtrabackup_backup.log
+  tags: [uninstall]
+
+- name: Remove the mysql OS user and group (the RPM leaves them)
+  shell: |
+    c=0
+    if id mysql >/dev/null 2>&1; then userdel mysql && c=1; fi
+    if getent group mysql >/dev/null; then groupdel mysql && c=1; fi
+    [ "$c" = 1 ] && echo CHANGED || true
+  register: un_user
+  changed_when: "'CHANGED' in un_user.stdout"
+  tags: [uninstall]
+
+- name: Close the MySQL port in firewalld
+  ansible.posix.firewalld:
+    port: "{{ mysql_port }}/tcp"
+    permanent: yes
+    immediate: yes
+    state: disabled
+  failed_when: false
+  tags: [uninstall]
+
+- name: Forget the removed unit
+  shell: systemctl daemon-reload && systemctl reset-failed mysqld 2>/dev/null; true
+  changed_when: false
+  tags: [uninstall]
+
+- name: Verify nothing is left
+  shell: |
+    echo "packages=[$(rpm -qa | grep -iE '^(mysql|percona)' | tr '\n' ' ')]"
+    echo "unit=$(systemctl list-unit-files mysqld.service --no-legend 2>/dev/null | awk '{print $1}')"
+    for p in {{ data_dir }} {{ log_dir }} {{ backup_dir }} /etc/my.cnf /root/.my.cnf; do [ -e "$p" ] && echo "LEFT $p"; done
+    id mysql >/dev/null 2>&1 && echo "LEFT user mysql"
+    echo "port3306=$(firewall-cmd --list-ports 2>/dev/null | grep -c '{{ mysql_port }}/tcp')"
+    true
+  register: un_verify
+  changed_when: false
+  failed_when: "'LEFT' in un_verify.stdout or 'packages=[]' not in un_verify.stdout"
+  tags: [uninstall]
+
+- name: Display
+  debug:
+    msg: "{{ inventory_hostname }}: {{ un_verify.stdout_lines }}"
+  tags: [uninstall]
