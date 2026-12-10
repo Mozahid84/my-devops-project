@@ -23,9 +23,9 @@
   changed_when: "'REMOVED' in un_pkgs.stdout"
   tags: [uninstall]
 
-- name: Remove repo files the repo packages don't own (percona-release enable-only, config-manager edits)
+- name: Remove repo files the repo packages do not own (percona-release enable-only + the .bak copies it leaves on removal, config-manager edits)
   shell: |
-    ls /etc/yum.repos.d/percona-*.repo /etc/yum.repos.d/mysql-community*.repo* 2>/dev/null | xargs -r rm -fv
+    ls /etc/yum.repos.d/percona-*.repo* /etc/yum.repos.d/mysql-community*.repo* 2>/dev/null | xargs -r rm -fv
   register: un_repos
   changed_when: un_repos.stdout != ''
   tags: [uninstall]
