@@ -35,7 +35,9 @@ play. So `target` is passed as an extra-var, not as `--limit`.
 
 **Which server is the source?** The answer comes from the live servers,
 not from the inventory (`topology.yml`, added to every playbook). The
-source is *the one writable server that is not itself a replica*. Without
+source is *the one writable server that is not itself a replica and holds
+the `repl` account* (the account rule was added 2026-12-10: a fresh or torn-down
+pair is two writable servers without it, which is not split-brain). Without
 this check, a rerun of `full-repl` after a switchover would have pointed
 vm6 back at vm5 (the role default), breaking the pair. The check
 recognises three cases:
