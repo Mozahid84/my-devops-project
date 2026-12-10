@@ -24,7 +24,10 @@
 > [failover guide](mysql-replication-failover-implementation.md)) and
 > sync-rebuild (#17–20,
 > [sync-rebuild guide](mysql-replication-sync-rebuild-implementation.md)) were
-> built and drilled the same day.
+> built and drilled the same day. The reverse path (teardown / rewind /
+> reset-baseline, #21–25,
+> [rewind guide](mysql-rewind-and-teardown-implementation.md)) followed on
+> 2026-12-10, ending with a full rebuild from bare VMs.
 > Teardown/rewind is next.
 
 ## What you're building
@@ -1527,6 +1530,64 @@ class AnsibleMysqlDeployer:
             "sync_rebuild.yml", extra_vars={**self._build_extra_vars(), "rebuild_target": target,
                                             "rebuild_force_reseed": bool(force_reseed)}))
 
+    # ---------------- reverse path (mysql-rewind-and-teardown-implementation.md) ----------------
+    # Two levels, like python-fastapi-oracle-dg / -mssql:
+    #   1 /teardown        both servers re-initialised, MySQL stays installed
+    #     /rewind          teardown + the full-repl steps
+    #   2 /reset-baseline  uninstall: MySQL + XtraBackup removed (a superset of teardown)
+
+    def get_rewind_plan(self) -> Dict[str, object]:
+        """Static description of the reverse path (not a dry-run)."""
+        return {
+            "note": "Describes what each endpoint does; not a live dry-run.",
+            "teardown": {
+                "level": 1,
+                "endpoint": "POST /api/v1/deploy/teardown",
+                "playbooks": ["teardown.yml"],
+                "removes": [
+                    "Replication on whichever host is the replica (config, relay logs)",
+                    "Both datadirs wiped and re-initialised by the RPM's first-start script: "
+                    "labdb, repl and dba users, binlogs, GTID history (gtid_executed empty), "
+                    "persisted settings (read_only), server_uuid (new)",
+                    "XtraBackup workspace (/backup/xtrabackup contents) and /tmp/xtrabackup_backup.log",
+                ],
+                "keeps": ["MySQL 8.4.10 + XtraBackup packages and repos", "lab config /etc/my.cnf.d/lab-replication.cnf",
+                          "root password (re-set, so /root/.my.cnf still works)", "firewalld 3306", "error logs",
+                          "SSH key mesh", "API service"],
+                "note": "MySQL Workbench can't log in as dba until the rebuild recreates it.",
+            },
+            "rewind": {
+                "level": "1 + rebuild",
+                "endpoint": "POST /api/v1/deploy/rewind",
+                "playbooks": ["teardown.yml"] + [p for _, p in self.FULL_REPL_STEPS],
+                "note": "Rebuild = the same steps as POST /deploy/full-repl; vm5 becomes the source again.",
+            },
+            "reset_baseline": {
+                "level": 2,
+                "endpoint": "POST /api/v1/deploy/reset-baseline",
+                "playbooks": ["uninstall.yml"],
+                "removes": [
+                    "Everything teardown removes, plus:",
+                    "mysql-community-* 8.4.10, percona-xtrabackup-84, mysql84-community-release, percona-release",
+                    "MySQL/Percona repo files; AppStream mysql module reset",
+                    "/var/lib/mysql, /var/log/mysql, /backup/xtrabackup, /etc/my.cnf(.d), /root/.my.cnf, /var/log/mysqld.log",
+                    "mysql OS user + group, firewalld 3306",
+                ],
+                "keeps": ["CentOS vault repo edits", "rsync, policycoreutils-python-utils", "SSH key mesh",
+                          "the API service on VM5 (venv, mysql-api.service, :8002)"],
+                "then": "POST /api/v1/deploy/full-repl rebuilds from bare",
+            },
+        }
+
+    def deploy_teardown(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("teardown.yml", extra_vars=self._build_extra_vars()))
+
+    def deploy_rewind(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self._run_steps((("teardown", "teardown.yml"),) + self.FULL_REPL_STEPS, {}))
+
+    def deploy_reset_baseline(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("uninstall.yml", extra_vars=self._build_extra_vars()))
+
     # ---------------- info ----------------
 
     def get_hosts(self) -> Dict:
@@ -1773,6 +1834,49 @@ async def deploy_sync_rebuild(background_tasks: BackgroundTasks, target: str, fo
                            message=f"Sync/rebuild of {target} started", minutes=5, target=target, force_reseed=force_reseed)
     background_tasks.add_task(deployer.deploy_sync_rebuild, task_id, target, force_reseed)
     return body
+
+
+
+# ---------------------------------------------------------------------------
+# Reverse path -- two levels (docs/guides/mysql-rewind-and-teardown-implementation.md)
+# ---------------------------------------------------------------------------
+
+@router.get("/rewind-plan")
+async def get_rewind_plan():
+    """What /teardown, /rewind and /reset-baseline remove and keep (static, read-only)."""
+    return deployer.get_rewind_plan()
+
+
+@router.post("/teardown")
+async def deploy_teardown(background_tasks: BackgroundTasks):
+    """LEVEL 1: both servers re-initialised -- no replication, lab data, lab users or GTID history.
+    MySQL stays installed and root keeps its password. Rebuild: /full-repl."""
+    logger.info("Received deployment request - Teardown (level 1)")
+    task_id, body = _start("teardown", None, playbook="teardown.yml",
+                           message="Teardown started (both servers re-initialised)", minutes=2)
+    background_tasks.add_task(deployer.deploy_teardown, task_id)
+    return body
+
+
+@router.post("/rewind")
+async def deploy_rewind(background_tasks: BackgroundTasks):
+    """LEVEL 1 + rebuild: teardown, then the /full-repl steps (site, backup, replication, validate)."""
+    logger.info("Received deployment request - Rewind (teardown + full-repl)")
+    task_id, body = _start("rewind", None, playbook="teardown.yml + full-repl steps",
+                           message="Rewind started: teardown, then rebuild via the full-repl steps", minutes=5)
+    background_tasks.add_task(deployer.deploy_rewind, task_id)
+    return body
+
+
+@router.post("/reset-baseline")
+async def deploy_reset_baseline(background_tasks: BackgroundTasks):
+    """LEVEL 2: MySQL + XtraBackup uninstalled, both VMs back to pre-install (the API on VM5 stays).
+    Does not rebuild: call /full-repl afterwards."""
+    logger.info("Received deployment request - Reset baseline (level 2)")
+    task_id, body = _start("reset-baseline", None, playbook="uninstall.yml",
+                           message="Reset to bare VMs started (uninstall)", minutes=3)
+    background_tasks.add_task(deployer.deploy_reset_baseline, task_id)
+    return body
 ```
 
 Four write endpoints — `install`, `backup`, `replication`, plus the
@@ -1990,6 +2094,7 @@ Teardown/rewind/reset-baseline:
 | Switchover/failover (separate guide) built here too | `topology.yml` (live source detection, split-brain refusal) runs first in site/backup/replication/validate; `switchover`/`failover`/`rejoin`/`repl-status` endpoints. See [`mysql-replication-failover-implementation.md`](mysql-replication-failover-implementation.md) |
 | Seed stream only vm5 → vm6 | SSH key **mesh** (each host's devops key on every host), so a reseed also works vm6 → vm5; stream fails loudly (`set -eo pipefail`, `completed OK!`) |
 | Sync-rebuild guide: reconnect only, reseed of a role-reversed host "not implemented" | `/sync-rebuild` chooses NONE/A/B/C from GTID arithmetic and replica status, reseeds in either direction, escalates A/B → C. See [`mysql-replication-sync-rebuild-implementation.md`](mysql-replication-sync-rebuild-implementation.md) |
+| Rewind/teardown plan: wipe vm6 only, `--initialize-insecure`, passwords on command lines | Both datadirs re-initialised via the RPM first-start path; reset-baseline = uninstall (superset). See [`mysql-rewind-and-teardown-implementation.md`](mysql-rewind-and-teardown-implementation.md) |
 | Restore keeps the datadir's config files | Also deletes `mysqld-auto.cnf` (the source's SET PERSIST values) and fences the replica read-only |
 | App layer from the plan | Ported from `python-fastapi-oracle-dg`: atomic 409 guard, failed status on rc≠0, masking, `logs/latest?source=ansible`, `ansible-playbook` found beside the venv's python |
 
@@ -2020,7 +2125,17 @@ Teardown/rewind/reset-baseline:
 | 19 | T8, binlog file deleted from disk so path A fails at run time: **escalation race**. The `rescue` set the flag on vm5 *after* vm6 had already decided "no reseed", so vm6 skipped the stream and **vm5 restored the stale T7 seed** left in `/backup/xtrabackup` (rolled back to old data). Fixed: lockstep probe instead of `rescue`; restore refuses a backup not streamed in this run and empties `backup_dir` afterwards. 27 tests | ❌ → fixed | `630c244` |
 | 20 | T8b after the fix: A, then 1236 "Could not open log file", then ESCALATING to C, fresh stream, 29 = 29 rows. Cleaned vm6's binlog index (`PURGE BINARY LOGS TO`), `switchover?target=vm5`, `full-repl` rerun `changed=0`: vm5 source, vm6 replica, 31 = 31 rows, identical GTIDs | ✅ | n/a |
 
-## Current state snapshot (2026-12-06, after the DR drill)
+### 2026-12-10
+
+| # | What | Result / evidence | Commit |
+|---|---|---|---|
+| 21 | User added the two MySQL Workbench 26.10 connections | ✅ | n/a |
+| 22 | Built the reverse path: `/teardown` (level 1: both datadirs re-initialised via the RPM first-start path, root re-secured, `RESET BINARY LOGS AND GTIDS`), `/rewind` (teardown + full-repl steps), `/reset-baseline` (level 2: uninstall), `/rewind-plan`. Found while designing: **`topology.yml` would call a fresh/torn-down pair split-brain** (two writable non-replicas), so teardown → full-repl and any build from bare would refuse. A source must now also hold the `repl` account. 34 tests | ✅ | `716269f` |
+| 23 | `teardown` ×2 (40 s each): empty GTIDs, new UUIDs, only system schemas and root, `validate_password` back. `full-repl` 100 s (fresh pair, defaults). `rewind` 120 s | ✅ | n/a |
+| 24 | `reset-baseline` 40 s: packages/unit/user/3306 gone, API healthy. `percona-release` left `*.repo.bak` files, so the glob was widened; rerun clean | ⚠️ → fixed | (cleanup commit) |
+| 25 | **`full-repl` from bare 140 s** (the first bare build since topology detection). Rerun `changed=0`, `dba` TLS 1.3 login to both from Windows | ✅ | n/a |
+
+## Current state snapshot (2026-12-10, after reset-baseline → full-repl)
 
 | Item | VM5 `devops_VM5` 192.168.70.133 | VM6 `devops_VM6` 192.168.70.134 |
 |---|---|---|
@@ -2028,8 +2143,8 @@ Teardown/rewind/reset-baseline:
 | MySQL / XtraBackup | 8.4.10 / 8.4.0-8 | 8.4.10 / 8.4.0-8 |
 | server_id / read-only | 1 / `read_only=0` | 2 / `super_read_only=1` |
 | Replication | — | GTID auto-position from 192.168.70.133, TLS, lag 0 |
-| server_uuid | `529662a9…` (reseeded in sync-rebuild T8b) | `b6babb7c…` (reseeded in T5) |
-| DR endpoints | `switchover` / `failover` / `rejoin` / `sync-rebuild` / `repl-status` live-tested both directions | |
+| server_uuid | `6d35bf3e…` (fresh install 2026-12-10) | `918005de…` (seeded from vm5) |
+| DR + reverse endpoints | `switchover` / `failover` / `rejoin` / `sync-rebuild` / `repl-status` / `teardown` / `rewind` / `reset-baseline` live-tested both directions | |
 | Services | `mysqld` enabled, `mysql-api.service` :8002 | `mysqld` enabled |
 | SELinux / firewall | enforcing / 3306, 8002 | enforcing / 3306 |
 | Config | `/etc/my.cnf.d/lab-replication.cnf`, root creds `/root/.my.cnf` (0600) | same |
@@ -2102,6 +2217,19 @@ Teardown/rewind/reset-baseline:
   `PURGE BINARY LOGS BEFORE NOW()` can skip a log rotated the same second;
   `PURGE BINARY LOGS TO '<file>'` is exact and also cleans index entries for
   files deleted by hand.
+- **A "source" needs evidence, not just writability.** Two writable
+  non-replicas is split-brain only if both have *been* sources. A fresh or
+  torn-down pair looks identical except for the replication account, so
+  topology requires it. Test the reverse path against every guard added for
+  the forward path.
+- **Reset with the vendor's own first-start path.** Empty the datadir, then
+  `systemctl start mysqld`: `mysqld_pre_systemd` initialises it exactly like
+  a fresh install (temporary password, `validate_password`). Then
+  `RESET BINARY LOGS AND GTIDS`, because the bootstrap `ALTER USER` is
+  binlogged.
+- **Uninstall leaves things behind.** `percona-release` writes `*.repo.bak`
+  files on removal, and the RPM keeps the `mysql` user and group. Verify
+  "nothing left" in the playbook itself.
 - **Drill with real crashes:** `systemctl kill -s SIGKILL mysqld` then
   `systemctl stop` (otherwise `Restart=on-failure` brings it back), and
   write markers right before the crash to measure data loss.
@@ -2112,8 +2240,8 @@ Teardown/rewind/reset-baseline:
 |---|---|---|
 | 1 | Switchover / failover / rejoin / repl-status (per `mysql-replication-failover-implementation.md`) | ✅ 2026-12-06, drill passed both directions (`b56ab0c`, `5a1ad8a`, `961686e`) |
 | 2 | Sync-rebuild per `mysql-replication-sync-rebuild-implementation.md` | ✅ 2026-12-06: `/sync-rebuild?target=` NONE/A/B/C + escalation, 8 live scenarios (`e3dc47f`, `630c244`) |
-| 3 | Teardown / rewind / reset-baseline per `mysql-rewind-and-teardown-implementation.md` | ☐ |
-| 4 | MySQL Workbench connections on the Windows host (Workbench 26.10) | ☐ user adds 2 connections (26.10 steps below) |
+| 3 | Teardown / rewind / reset-baseline per `mysql-rewind-and-teardown-implementation.md` | ✅ 2026-12-10: both levels, then reset-baseline → full-repl from bare (`716269f`) |
+| 4 | MySQL Workbench connections on the Windows host (Workbench 26.10) | ✅ 2026-12-10, added by the user ("VM5 source (primary)", "VM6 source (secondary)"). Names are role-based but roles swap after a switchover: `@@read_only=0` = source |
 | 5 | Optional: 4 GB RAM like the other VMs (user chose to keep 3 GB) | — |
 
 ## MySQL Workbench (Windows host)

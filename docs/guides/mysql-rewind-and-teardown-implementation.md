@@ -1,668 +1,380 @@
-# MySQL Replication Lab Rewind & Teardown — Implementation Plan
+# MySQL Replication Lab Rewind & Teardown — Implementation
 
-> This is the concrete, MySQL-specific implementation of the generic pattern
-> sketched in [`mysql-rewind-and-teardown-design.md`](mysql-rewind-and-teardown-design.md).
-> That doc is a template shared with the MSSQL/Oracle design docs; this one
-> is traced from the actual task files in
-> [`mysql-fastapi-build-from-scratch.md`](mysql-fastapi-build-from-scratch.md)
-> and is meant to be followed step by step, by hand, to implement it — the
-> same relationship
-> [`oracle-rewind-and-teardown-implementation.md`](oracle-rewind-and-teardown-implementation.md)
-> has to the Oracle build guide.
+> **Status: built and live-tested on 2026-12-10** on `devops_VM5` /
+> `devops_VM6` through `python-fastapi-mysql` (`mysql-api.service`, :8002 on
+> VM5). Commit `716269f`, plus a cleanup fix. The code listings are copied
+> from the repo.
 >
-> Same caveat as the rest of this series: **a plan to review, not a record
-> of a working build** — nothing here has run against `devops_VM5`/
-> `devops_VM6` yet.
+> This is the MySQL version of the two-level reverse path in the other labs:
+> [`oracle-rewind-and-teardown-implementation.md`](oracle-rewind-and-teardown-implementation.md)
+> and `python-fastapi-mssql`. The generic template is
+> [`mysql-rewind-and-teardown-design.md`](mysql-rewind-and-teardown-design.md).
 
-## Context
+## The three endpoints
 
-`python-fastapi-mysql/` (per the build guide) has no reverse path at all
-yet — `POST /deploy/install`, `/backup`, and `/replication` only build
-forward. This plan adds a real teardown/rewind/reset-baseline path, in the
-same tree the build guide creates: `python-fastapi-mysql/ansible/`. There's
-no AWX/GitLab-driven parallel tree for MySQL the way `ansible-mssql-deploy/`
-diverges from `python-fastapi-mssql/ansible/` — same as the Oracle plan,
-there's no scope question to resolve here.
+| Endpoint | Level | Playbooks | End state | Rebuild |
+|---|---|---|---|---|
+| `GET /deploy/rewind-plan` | — | none | Static description of what each level removes and keeps | — |
+| `POST /deploy/teardown` | 1 | `teardown.yml` | Both servers **freshly installed and secured**: no replication, no `labdb`, no `repl`/`dba` users, empty GTID history, new `server_uuid`, writable | `/full-repl` |
+| `POST /deploy/rewind` | 1 + rebuild | `teardown.yml` → `site` → `backup` → `replication` → `validate` | A healthy pair, vm5 → vm6, from a clean history | (included) |
+| `POST /deploy/reset-baseline` | 2 | `uninstall.yml` | **Bare VMs**: no MySQL/Percona packages, repos, data, logs, config, credentials, `mysql` user or port 3306 | `/full-repl` |
 
-Decisions, matching the MSSQL/Oracle plans' precedent:
-- **Safety**: new endpoints fire immediately, no confirmation gate.
-- **`reset-baseline`**: wipes MySQL back to a bare VM only. It does not
-  reinstall — call `POST /deploy/install` (or `/full-repl`) afterward.
-- **`local_backup_dir` is cleared, unlike Oracle's `software/`.** MySQL's
-  XtraBackup snapshot is entirely regenerable from a live primary — there's
-  no manually-downloaded install media in this build the way there is for
-  Oracle, so nothing here needs the same "never touch this" carve-out that
-  guide had to add.
+All three return `409` while another task is running.
 
-The end goal: get the code changes in place, then run a **reset-baseline →
-full-repl** cycle as proof the build goes straight through on a genuinely
-bare VM pair, the same proof point the other two plans used.
+**Level 1 keeps:**
+- packages and repos
+- `/etc/my.cnf.d/lab-replication.cnf`
+- firewalld 3306 and the error logs
+- the SSH key mesh
+- `/root/.my.cnf` (the root password is set back to the same value)
+- the API
 
-## What state actually needs reversing
+**Level 2 keeps:**
+- the CentOS vault repo edits
+- `rsync` and `policycoreutils-python-utils`
+- the SSH key mesh
+- the API service on VM5 (venv, unit, :8002). It stayed healthy throughout.
 
-Traced from the task files in the build guide:
+## Design: what changed from the plan, and why
 
-| Created by | State | Reversed by |
-|---|---|---|
-| `install.yml` | `mysql-community-server`/`-client` packages, `percona-xtrabackup` package, 2 yum repo definitions (MySQL + Percona), `/root/.mysql_bootstrapped` marker | `uninstall.yml` (new) |
-| `configure.yml` | `log_dir`, `backup_dir` (owned `mysql:mysql`), `/etc/my.cnf.d/lab-replication.cnf` | `uninstall.yml` (new) |
-| `replication_user.yml` | `repl`@`%` user + `REPLICATION SLAVE` grant (vm5) | `teardown.yml` (new) |
-| `backup.yml` | XtraBackup snapshot files in `backup_dir` (vm5) | `teardown.yml` (new) |
-| `restore.yml` | vm6's restored `data_dir`, `gtid_purged` set, `local_backup_dir` on the controller, relayed backup files in vm6's `backup_dir` | `teardown.yml` (new) |
-| `replication.yml` | Replica threads running, `CHANGE REPLICATION SOURCE TO` config, GTID replication metadata | `teardown.yml` (new) |
-| `site.yml` post_tasks | `/tmp/mysql_deployment_<host>.txt` | both |
+| Plan | Built / why |
+|---|---|
+| Teardown wipes **vm6 only** ("almost all replication state lives on the replica") | **Both** datadirs are re-initialised. After switchovers, failovers and reseeds, either host can be the source, and both carry extra server UUIDs in `gtid_executed`, persisted `read_only` (`mysqld-auto.cnf`), `labdb` and the lab users. Wiping both is the only way back to a known state, and it is direction-agnostic. |
+| `mysqld --initialize-insecure`, then `UNINSTALL COMPONENT validate_password` | **The RPM's own first-start path**: an empty datadir plus `systemctl start mysqld` makes `mysqld_pre_systemd` run `--initialize` and log a temporary password. The result matches a fresh install, including the `validate_password` component (verified). The task picks the *new* temporary-password line by counting lines before the start. |
+| Root password on the command line (`-p'…'`) | Temporary password via the `TMP_PW` environment variable with `--no-defaults` and `no_log`. The real password only appears inside the `no_log` task. `/root/.my.cnf` is untouched and works again afterwards. |
+| — | `RESET BINARY LOGS AND GTIDS` after the bootstrap. `ALTER USER` is binlogged, so without it each server would start with `own_uuid:1`. The assert checks for `gtid_executed=[]`. |
+| `local_backup_dir` on the controller | There is none: the seed is streamed. `/backup/xtrabackup` is emptied, not deleted, so `configure.yml` stays `changed=0`. |
+| Uninstall removes `mysql80-community-release` | The real packages: every `mysql-community-*` 8.4.10, `percona-xtrabackup-84`, `mysql84-community-release`, `percona-release`. dnf showed nothing else depending on them. |
+| — | Uninstall also removes the repo files those packages don't own: `percona-release enable-only` output, and the **`*.repo.bak` copies `percona-release` leaves on removal** (found live). It resets the AppStream `mysql` module, removes the `mysql` user and group (the RPM leaves them), closes 3306, and removes `/root/.my.cnf` and both logs. Then it **verifies** that nothing is left. |
+| Reset-baseline = teardown + uninstall | Uninstall only, since it is a superset (the datadir goes too). It doesn't need a working mysqld, so it also works on a broken server. |
 
-**Ordering note — why this teardown is asymmetric between vm5 and vm6,
-unlike MSSQL's AG or Oracle's broker configuration.** MSSQL's Availability
-Group needs an independent `DROP AVAILABILITY GROUP` on *each* replica
-(`CLUSTER_TYPE=NONE` has no shared state). Oracle's broker configuration is
-the opposite — one `REMOVE CONFIGURATION` command, issued once, updates
-both databases' control files at once. MySQL replication is neither: almost
-**all** of the replication-specific state lives on the replica (vm6) —
-`CHANGE REPLICATION SOURCE TO`, the running replica threads, and the GTID
-position it tracks. vm5's *only* replication-specific state is the `repl`
-user account; nothing on vm5 needs to be told the replica is going away.
-`teardown.yml` reflects that directly: it does real work on vm6 (stop
-threads, reset replication, wipe and reinitialize the datadir) and almost
-nothing on vm5 (drop one user, clear backup artifacts).
+**The bug this found in the earlier work.** A fresh or torn-down pair is two
+**writable non-replicas**, and `topology.yml` (added for switchover) called
+that **split-brain**. So `/teardown` → `/full-repl`, and every first build
+from bare since topology was added, would have been refused. The rule is
+now that a writable non-replica only counts as a source if it holds the
+`repl` account:
+- `replication_user.yml` creates the account on the source only.
+- It reaches a replica only through the seed, and a replica is read-only.
 
-**Why vm6 gets a full datadir wipe + reinitialize, not just
-`RESET REPLICA ALL`.** Unlike MSSQL's `AdventureWorks` or Oracle's `orcl` —
-one named user database that can be dropped on its own, leaving the rest of
-the instance untouched — vm6's entire datadir came from the XtraBackup
-restore in the first place. There's no pre-existing, independent data on
-vm6 to preserve; everything in `{{ data_dir }}` is a byte-for-byte copy of
-vm5 as of the backup. `RESET REPLICA ALL` alone would leave that copied
-data sitting there, undifferentiated from a real independent database — a
-full wipe and `mysqld --initialize-insecure` is what actually returns vm6
-to "MySQL installed, no meaningful data," the equivalent end state to
-MSSQL/Oracle's teardown.
+So a fresh pair falls back to the defaults (vm5 → vm6). A real stale old
+primary still has the account, so split-brain is still detected there.
 
-**Why vm6's root password needs re-securing after the reinitialize.**
-`mysqld --initialize-insecure` creates a brand-new system schema with a
-blank root password and `validate_password` back at its packaged default
-(enabled) — both of `install.yml`'s one-time bootstrap steps (`ALTER USER`,
-`UNINSTALL COMPONENT`) only applied to the *previous* system schema, which
-just got wiped along with everything else. `teardown.yml` repeats both
-steps against the fresh instance so vm6 doesn't sit there with a blank
-root password, even briefly, even in a lab.
+## Code
 
-## File-by-file changes
-
-### 1. New: `python-fastapi-mysql/ansible/roles/mysql_repl/tasks/teardown.yml`
-
-Reverses `replication.yml` + `backup.yml` + `restore.yml` +
-`replication_user.yml`. Leaves MySQL installed and running on both hosts.
+### `ansible/roles/mysql_repl/tasks/teardown.yml`
 
 ```yaml
 ---
-# Reverse replication.yml + backup.yml + restore.yml + replication_user.yml.
-# Leaves MySQL installed and configured on both hosts; safe to re-run.
+# LEVEL 1 teardown: both servers back to "MySQL freshly installed and
+# secured" -- no replication, no lab data, no lab users, empty GTID history.
+# Rebuild: POST /deploy/full-repl (or /rewind = this + full-repl).
+#
+# Symmetric on purpose (the plan wiped only vm6): after switchovers, failovers
+# and reseeds either host may be the source, have extra server UUIDs in its
+# GTID history, persisted read_only flags (mysqld-auto.cnf) and the lab users.
+# Re-initialising BOTH datadirs is the only way back to a known state.
+#
+# Re-initialisation uses the RPM's own first-start path (mysqld_pre_systemd
+# runs mysqld --initialize when the datadir is empty and logs a temporary
+# root password to log-error), so the result matches a fresh install --
+# including the validate_password component. The root password is then set
+# back to mysql_root_password, so /root/.my.cnf keeps working.
+#
+# KEEPS: packages + repos, /etc/my.cnf.d/lab-replication.cnf, firewalld 3306,
+# log files, the SSH key mesh, /root/.my.cnf, the API service.
 
-- name: Stop replica threads on vm6
-  shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "STOP REPLICA;"
-  when: inventory_hostname == 'vm6'
-  changed_when: true
-  failed_when: false
-  tags:
-    - teardown
-
-- name: Reset replication configuration on vm6 (clears CHANGE REPLICATION SOURCE + GTID metadata)
-  shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "RESET REPLICA ALL;"
-  when: inventory_hostname == 'vm6'
-  changed_when: true
-  failed_when: false
-  tags:
-    - teardown
-
-- name: Stop mysqld on vm6 before wiping its replicated data
-  systemd:
-    name: mysqld
-    state: stopped
-  when: inventory_hostname == 'vm6'
-  tags:
-    - teardown
-
-- name: Wipe vm6's datadir (everything there came from the replication relationship)
-  file:
-    path: "{{ data_dir }}"
-    state: "{{ item }}"
-    owner: mysql
-    group: mysql
-    mode: '0750'
-  loop:
-    - absent
-    - directory
-  when: inventory_hostname == 'vm6'
-  tags:
-    - teardown
-
-- name: Reinitialize vm6 as a bare MySQL instance
-  shell: |
-    mysqld --initialize-insecure --user=mysql --datadir={{ data_dir }}
-  when: inventory_hostname == 'vm6'
-  changed_when: true
-  tags:
-    - teardown
-
-- name: Start mysqld on vm6 (bare instance, no replication)
-  systemd:
-    name: mysqld
-    state: started
-  when: inventory_hostname == 'vm6'
-  tags:
-    - teardown
-
-- name: Wait for mysqld to come up on vm6
-  wait_for:
-    host: "{{ ansible_host }}"
-    port: "{{ mysql_port }}"
-    delay: 5
-    timeout: 60
-  when: inventory_hostname == 'vm6'
-  tags:
-    - teardown
-
-- name: Secure the reinitialized instance's root password on vm6
-  shell: |
-    mysql -u root -e "
-    ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ mysql_root_password }}';
-    UNINSTALL COMPONENT 'file://component_validate_password';
-    "
-  when: inventory_hostname == 'vm6'
-  changed_when: true
-  failed_when: false
-  tags:
-    - teardown
-
-- name: Drop the replication user on vm5
-  shell: |
-    mysql -u root -p'{{ mysql_root_password }}' -e "DROP USER IF EXISTS '{{ mysql_repl_user }}'@'%';"
-  when: inventory_hostname == 'vm5'
-  changed_when: true
-  tags:
-    - teardown
-
-- name: Remove backup artifacts
-  file:
-    path: "{{ backup_dir }}"
-    state: absent
-  tags:
-    - teardown
-
-- name: Remove deployment summary file
-  file:
-    path: "/tmp/mysql_deployment_{{ inventory_hostname }}.txt"
-    state: absent
-  tags:
-    - teardown
-
-- name: Clear controller-side backup relay directory (vm5 only, runs once)
-  file:
-    path: "{{ local_backup_dir }}"
-    state: absent
-  delegate_to: localhost
-  become: false
-  when: inventory_hostname == "vm5"
-  tags:
-    - teardown
-```
-
-`Remove backup artifacts` runs unconditionally on both hosts — `backup_dir`
-holds the original XtraBackup snapshot on vm5 and the relayed copy on vm6,
-both equally regenerable, so there's no need for the two separate
-per-host tasks the earlier state table might suggest.
-
-### 2. New: `python-fastapi-mysql/ansible/roles/mysql_repl/tasks/uninstall.yml`
-
-Deep wipe — packages, repos, all three managed directories, and the
-lab-specific config file. Returns each host to a bare VM.
-
-```yaml
----
-# Deep wipe: removes MySQL and Percona XtraBackup entirely, returning the
-# host to a bare VM. Run teardown.yml first if replication might still be
-# active -- this file does not attempt any replication-aware cleanup, it
-# just stops the service and deletes everything.
+- name: Stop replication if this server is a replica (ignore if mysqld is down)
+  shell: mysql -e "STOP REPLICA;" 2>/dev/null || true
+  changed_when: false
+  tags: [teardown]
 
 - name: Stop mysqld
   systemd:
     name: mysqld
     state: stopped
-  failed_when: false
-  tags:
-    - uninstall
+  tags: [teardown]
 
-- name: Remove MySQL Community Server and client packages
-  yum:
-    name:
-      - "mysql-community-server-{{ mysql_version }}"
-      - "mysql-community-client-{{ mysql_version }}"
-    state: absent
-  tags:
-    - uninstall
+- name: Wipe the datadir (data, users, GTID history, binlogs, persisted settings)
+  shell: find {{ data_dir }} -mindepth 1 -delete
+  changed_when: true
+  tags: [teardown]
 
-- name: Remove Percona XtraBackup package
-  yum:
-    name: "{{ percona_xtrabackup_package }}"
-    state: absent
-  tags:
-    - uninstall
+- name: Empty the XtraBackup workspace and its log
+  shell: |
+    find {{ backup_dir }} -mindepth 1 -delete 2>/dev/null || true
+    rm -f /tmp/xtrabackup_backup.log
+  changed_when: true
+  tags: [teardown]
 
-- name: Remove the MySQL Yum repository package
-  yum:
-    name: mysql80-community-release
-    state: absent
-  failed_when: false
-  tags:
-    - uninstall
-
-- name: Remove the Percona repository package
-  yum:
-    name: percona-release
-    state: absent
-  failed_when: false
-  tags:
-    - uninstall
-
-- name: Remove the data directory
-  file:
-    path: "{{ data_dir }}"
-    state: absent
-  tags:
-    - uninstall
-
-- name: Remove the log directory
-  file:
-    path: "{{ log_dir }}"
-    state: absent
-  tags:
-    - uninstall
-
-- name: Remove the backup directory
-  file:
-    path: "{{ backup_dir }}"
-    state: absent
-  tags:
-    - uninstall
-
-- name: Remove the lab replication config file
-  file:
-    path: /etc/my.cnf.d/lab-replication.cnf
-    state: absent
-  tags:
-    - uninstall
-
-- name: Remove the root password bootstrap marker
-  file:
-    path: /root/.mysql_bootstrapped
-    state: absent
-  tags:
-    - uninstall
-
-- name: Reset any failed systemd unit state
-  command: systemctl reset-failed mysqld
-  failed_when: false
+- name: Remember how many temporary-password lines the error log already has
+  shell: grep -c 'temporary password' {{ log_dir }}/mysqld.log 2>/dev/null || true
+  register: td_pw_lines_before
   changed_when: false
-  tags:
-    - uninstall
+  tags: [teardown]
 
-- name: Remove deployment summary file
-  file:
-    path: "/tmp/mysql_deployment_{{ inventory_hostname }}.txt"
-    state: absent
-  tags:
-    - uninstall
+- name: Start mysqld (the RPM's pre-start script initialises the empty datadir)
+  systemd:
+    name: mysqld
+    state: started
+  tags: [teardown]
 
-- name: Clear controller-side backup relay directory (vm5 only, runs once)
-  file:
-    path: "{{ local_backup_dir }}"
-    state: absent
-  delegate_to: localhost
-  become: false
-  when: inventory_hostname == "vm5"
-  tags:
-    - uninstall
+- name: Wait for MySQL to listen
+  wait_for:
+    port: "{{ mysql_port }}"
+    timeout: 180
+  tags: [teardown]
+
+- name: Read the NEW temporary root password
+  shell: |
+    n=$(grep -c 'temporary password' {{ log_dir }}/mysqld.log || true)
+    [ "${n:-0}" -gt "{{ td_pw_lines_before.stdout | default('0', true) | int }}" ] || { echo "no new temporary password in {{ log_dir }}/mysqld.log" >&2; exit 1; }
+    grep 'temporary password' {{ log_dir }}/mysqld.log | tail -1 | sed 's/.*root@localhost: //'
+  register: td_temp_pw
+  changed_when: false
+  no_log: true
+  tags: [teardown]
+
+- name: Set the root password back to mysql_root_password (keeps /root/.my.cnf valid)
+  shell: |
+    mysql --no-defaults --connect-expired-password -u root -p"$TMP_PW" \
+      -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ mysql_root_password }}';"
+  environment:
+    TMP_PW: "{{ td_temp_pw.stdout }}"
+  no_log: true
+  changed_when: true
+  tags: [teardown]
+
+# ALTER USER is binlogged with this server's UUID; clear it so both servers
+# start with an EMPTY gtid_executed, exactly like a pre-replication install.
+- name: Clear the GTID history created by the bootstrap
+  shell: mysql -e "RESET BINARY LOGS AND GTIDS;"
+  changed_when: true
+  tags: [teardown]
+
+- name: Show the torn-down state
+  shell: |
+    mysql -N -e "SELECT CONCAT('version=', VERSION(), ' server_uuid=', @@server_uuid, ' read_only=', @@read_only, '/', @@super_read_only, ' gtid_executed=[', @@gtid_executed, ']')"
+    mysql -N -e "SELECT CONCAT('schemas=', GROUP_CONCAT(schema_name)) FROM information_schema.schemata"
+    mysql -N -e "SELECT CONCAT('users=', GROUP_CONCAT(CONCAT(user, '@', host))) FROM mysql.user"
+    echo "replica_config_rows=$(mysql -e 'SHOW REPLICA STATUS\G' | grep -c Source_Host)"
+  register: td_state
+  changed_when: false
+  tags: [teardown]
+
+- name: Display
+  debug:
+    msg: "{{ inventory_hostname }}: {{ td_state.stdout_lines }}"
+  tags: [teardown]
+
+- name: Assert a clean, independent server
+  assert:
+    that:
+      - "'gtid_executed=[]' in td_state.stdout"
+      - "'labdb' not in td_state.stdout"
+      - "'replica_config_rows=0' in td_state.stdout"
+      - "'read_only=0/0' in td_state.stdout"
+  tags: [teardown]
 ```
 
-Removing the two release packages (`mysql80-community-release`,
-`percona-release`) also removes the Yum repo files they own — no separate
-`yum_repository: state=absent` step needed the way the MSSQL/Oracle plans
-used for repos that were added a different way. Both are `failed_when:
-false` since a host that never got past `install.yml`'s repo-setup steps
-wouldn't have them installed at all.
-
-### 3. New: `python-fastapi-mysql/ansible/playbooks/teardown.yml`
+### `ansible/roles/mysql_repl/tasks/uninstall.yml`
 
 ```yaml
 ---
-- name: Tear down MySQL replication and backup artifacts
+# LEVEL 2 (reset-baseline): MySQL and XtraBackup completely removed, the VM
+# back to its pre-install state. A superset of teardown.yml (the datadir goes
+# with everything else), so teardown is not run first.
+# Rebuild: POST /deploy/full-repl.
+#
+# KEEPS (generic VM prep, re-applied idempotently by install.yml anyway):
+# CentOS vault repo edits, rsync + policycoreutils-python-utils, the devops
+# SSH key mesh, and on VM5 the API service (venv, mysql-api.service, :8002).
+
+- name: Stop and disable mysqld (ignore if not installed)
+  shell: |
+    systemctl stop mysqld 2>/dev/null || true
+    systemctl disable mysqld 2>/dev/null || true
+  changed_when: false
+  tags: [uninstall]
+
+- name: Remove MySQL Community, Percona XtraBackup and both repo packages
+  shell: |
+    pkgs=$(rpm -qa 'mysql-community-*' '{{ percona_xtrabackup_package }}' 'mysql84-community-release' 'percona-release' | tr '\n' ' ')
+    if [ -n "$pkgs" ]; then dnf -y -q remove $pkgs >/dev/null && echo "REMOVED $pkgs"; fi
+  register: un_pkgs
+  changed_when: "'REMOVED' in un_pkgs.stdout"
+  tags: [uninstall]
+
+- name: Remove repo files the repo packages do not own (percona-release enable-only + the .bak copies it leaves on removal, config-manager edits)
+  shell: |
+    ls /etc/yum.repos.d/percona-*.repo* /etc/yum.repos.d/mysql-community*.repo* 2>/dev/null | xargs -r rm -fv
+  register: un_repos
+  changed_when: un_repos.stdout != ''
+  tags: [uninstall]
+
+- name: Reset the AppStream mysql module (install.yml disables it again)
+  shell: |
+    if dnf -q module list --disabled mysql 2>/dev/null | grep -q '^mysql'; then dnf -y -q module reset mysql && echo RESET; fi
+  register: un_module
+  changed_when: "'RESET' in un_module.stdout"
+  tags: [uninstall]
+
+- name: Remove data, logs, backups, config and credentials
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ data_dir }}"
+    - "{{ log_dir }}"
+    - "{{ backup_dir }}"
+    - /etc/my.cnf.d
+    - /etc/my.cnf
+    - /etc/my.cnf.rpmsave
+    - /root/.my.cnf
+    - /var/log/mysqld.log
+    - /var/log/mysqld.log.rpmsave
+    - /var/lib/mysql-files
+    - /var/lib/mysql-keyring
+    - /run/mysqld
+    - /tmp/xtrabackup_backup.log
+  tags: [uninstall]
+
+- name: Remove the mysql OS user and group (the RPM leaves them)
+  shell: |
+    c=0
+    if id mysql >/dev/null 2>&1; then userdel mysql && c=1; fi
+    if getent group mysql >/dev/null; then groupdel mysql && c=1; fi
+    [ "$c" = 1 ] && echo CHANGED || true
+  register: un_user
+  changed_when: "'CHANGED' in un_user.stdout"
+  tags: [uninstall]
+
+- name: Close the MySQL port in firewalld
+  ansible.posix.firewalld:
+    port: "{{ mysql_port }}/tcp"
+    permanent: yes
+    immediate: yes
+    state: disabled
+  failed_when: false
+  tags: [uninstall]
+
+- name: Forget the removed unit
+  shell: systemctl daemon-reload && systemctl reset-failed mysqld 2>/dev/null; true
+  changed_when: false
+  tags: [uninstall]
+
+- name: Verify nothing is left
+  shell: |
+    echo "packages=[$(rpm -qa | grep -iE '^(mysql|percona)' | tr '\n' ' ')]"
+    echo "unit=$(systemctl list-unit-files mysqld.service --no-legend 2>/dev/null | awk '{print $1}')"
+    for p in {{ data_dir }} {{ log_dir }} {{ backup_dir }} /etc/my.cnf /root/.my.cnf; do [ -e "$p" ] && echo "LEFT $p"; done
+    id mysql >/dev/null 2>&1 && echo "LEFT user mysql"
+    echo "port3306=$(firewall-cmd --list-ports 2>/dev/null | grep -c '{{ mysql_port }}/tcp')"
+    true
+  register: un_verify
+  changed_when: false
+  failed_when: "'LEFT' in un_verify.stdout or 'packages=[]' not in un_verify.stdout"
+  tags: [uninstall]
+
+- name: Display
+  debug:
+    msg: "{{ inventory_hostname }}: {{ un_verify.stdout_lines }}"
+  tags: [uninstall]
+```
+
+### `ansible/playbooks/teardown.yml` (`uninstall.yml` has the same shape)
+
+```yaml
+---
+- name: "LEVEL 1 teardown: both servers re-initialised (no replication, data, lab users or GTID history); MySQL stays installed"
   hosts: mysql_servers
   become: yes
-  gather_facts: yes
-
-  pre_tasks:
-    - name: Check MySQL connectivity before teardown
-      shell: |
-        mysql -u root -p'{{ mysql_root_password }}' -e "SELECT 1;"
-      register: connectivity_check
-      retries: 5
-      delay: 5
-      until: connectivity_check.rc == 0
-      changed_when: false
-      failed_when: false
-      tags:
-        - teardown
+  gather_facts: no
 
   tasks:
     - name: Run teardown tasks
       include_role:
         name: mysql_repl
         tasks_from: teardown.yml
-      when: connectivity_check.rc == 0
-      tags:
-        - teardown
 ```
 
-Same shape as the other two plans' `teardown.yml` — the connectivity gate
-makes it safe to call `/deploy/teardown` against a host where MySQL isn't
-even running: it skips instead of erroring.
-
-### 4. New: `python-fastapi-mysql/ansible/playbooks/uninstall.yml`
+### `topology.yml` (changed probe and selection)
 
 ```yaml
----
-- name: Remove MySQL entirely and return both hosts to a bare VM
-  hosts: mysql_servers
-  become: yes
-  gather_facts: yes
-
-  tasks:
-    - name: Run uninstall tasks
-      include_role:
-        name: mysql_repl
-        tasks_from: uninstall.yml
-      tags:
-        - uninstall
+    repl=$(mysql -N -e "SELECT COUNT(*) FROM mysql.user WHERE user='{{ mysql_repl_user }}'")
+    echo "STATE=up RO=${ro} SOURCE=${src:-none} REPL=${repl}"
+...
+         | selectattr('topo_probe.stdout', 'search', 'STATE=up RO=0 SOURCE=none REPL=[1-9]')
 ```
 
-### 5. Edit: `python-fastapi-mysql/app/deployer.py`
-
-Add these methods to `AnsibleMysqlDeployer` (near `deploy_full_repl`),
-reusing the existing `SequenceStepError` pattern from
-`_run_full_repl_sequence`:
+### API (`app/deployer.py`)
 
 ```python
-def deploy_teardown(self, task_id: str) -> None:
-    self._run_task(task_id, lambda: self.ansible.run_playbook("teardown.yml", extra_vars=self._build_extra_vars()))
+    def deploy_teardown(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("teardown.yml", extra_vars=self._build_extra_vars()))
 
-def deploy_reset_baseline(self, task_id: str) -> None:
-    self._run_task(task_id, lambda: self.ansible.run_playbook("uninstall.yml", extra_vars=self._build_extra_vars()))
+    def deploy_rewind(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self._run_steps((("teardown", "teardown.yml"),) + self.FULL_REPL_STEPS, {}))
 
-def deploy_rewind(self, task_id: str) -> None:
-    self._run_task(task_id, self._run_rewind_sequence)
-
-def _run_rewind_sequence(self) -> Dict[str, object]:
-    results: Dict[str, object] = {}
-    results["teardown"] = self.ansible.run_playbook("teardown.yml", extra_vars=self._build_extra_vars())
-    if not results["teardown"]["success"]:
-        raise SequenceStepError("teardown step failed; see results.teardown for details", results)
-
-    results["reinstall_primary"] = self.ansible.run_playbook(
-        "site.yml",
-        limit="vm5",
-        extra_vars=self._build_extra_vars(),
-    )
-    if not results["reinstall_primary"]["success"]:
-        raise SequenceStepError("reinstall_primary step failed; see results.reinstall_primary for details", results)
-
-    return results
-
-def get_rewind_plan(self) -> Dict[str, object]:
-    """Static description of each destructive playbook -- not a live dry-run,
-    since these are shell/mysql/xtrabackup tasks that Ansible --check can't safely simulate."""
-    return {
-        "note": "Describes what each playbook does; not a live check-mode run.",
-        "teardown": {
-            "playbook": "teardown.yml",
-            "endpoint": "POST /api/v1/deploy/teardown",
-            "leaves_mysql_installed": True,
-            "steps": [
-                "Stop replica threads and RESET REPLICA ALL on vm6",
-                "Wipe vm6's datadir and reinitialize it as a bare MySQL instance, root password re-secured",
-                "Drop the replication user on vm5",
-                "Remove XtraBackup artifacts on both hosts",
-                "Clear the controller-side backup relay directory",
-            ],
-        },
-        "rewind": {
-            "playbooks": ["teardown.yml", "site.yml (limit vm5)"],
-            "endpoint": "POST /api/v1/deploy/rewind",
-            "leaves_mysql_installed": True,
-            "steps": [
-                "Everything in teardown, then",
-                "Re-run site.yml against vm5 only: reconfirm config and recreate the replication user",
-                "Leaves vm5 ready and vm6 as a bare instance -- ready to retry backup/replication",
-            ],
-        },
-        "reset-baseline": {
-            "playbook": "uninstall.yml",
-            "endpoint": "POST /api/v1/deploy/reset-baseline",
-            "leaves_mysql_installed": False,
-            "steps": [
-                "Stop mysqld",
-                "Remove MySQL and Percona XtraBackup packages and their yum repos",
-                "Delete data_dir, log_dir, backup_dir, and the lab replication config file",
-                "Clear the controller-side backup relay directory",
-                "Both hosts return to a bare VM -- call POST /api/v1/deploy/install to rebuild",
-            ],
-        },
-    }
+    def deploy_reset_baseline(self, task_id: str) -> None:
+        self._run_task(task_id, lambda: self.ansible.run_playbook("uninstall.yml", extra_vars=self._build_extra_vars()))
 ```
 
-### 6. Edit: `python-fastapi-mysql/app/routes/deploy.py`
+`get_rewind_plan()` returns the removes/keeps lists shown by
+`GET /rewind-plan`. The routes are in `app/routes/deploy.py`. The tests
+(34 in total) cover:
+- the plan content
+- each endpoint's playbook order
+- `rewind` stopping when teardown fails
+- the topology repl-account rule
+- no passwords on command lines
 
-Add four routes (same try/except/logging shape as the existing ones):
+## Run it
 
-```python
-@router.post("/teardown")
-async def deploy_teardown(background_tasks: BackgroundTasks):
-    """Tear down MySQL replication and backup artifacts.
-
-    Leaves MySQL installed and running on both hosts. Safe to re-run.
-    """
-    logger.info("Received deployment request - Teardown")
-    try:
-        task_id = deployer.start_task("teardown")
-        background_tasks.add_task(deployer.deploy_teardown, task_id)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": "Teardown started",
-            "engine": "ansible",
-            "playbook": "teardown.yml",
-            "estimated_duration_minutes": 5,
-        }
-    except Exception as e:
-        logger.error(f"Error initiating teardown: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate teardown: {str(e)}")
-
-
-@router.post("/rewind")
-async def deploy_rewind(background_tasks: BackgroundTasks):
-    """Tear down replication/backup artifacts, then rebuild a clean vm5.
-
-    Leaves vm6 as a bare MySQL instance -- ready to retry
-    POST /deploy/backup then /deploy/replication from a clean primary.
-    """
-    logger.info("Received deployment request - Rewind")
-    try:
-        task_id = deployer.start_task("rewind")
-        background_tasks.add_task(deployer.deploy_rewind, task_id)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": "Rewind started",
-            "engine": "ansible",
-            "playbooks": ["teardown.yml", "site.yml"],
-            "estimated_duration_minutes": 10,
-        }
-    except Exception as e:
-        logger.error(f"Error initiating rewind: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate rewind: {str(e)}")
-
-
-@router.post("/reset-baseline")
-async def deploy_reset_baseline(background_tasks: BackgroundTasks):
-    """Uninstall MySQL entirely and return both hosts to a bare VM.
-
-    Does not reinstall -- call POST /api/v1/deploy/install afterward to rebuild.
-    """
-    logger.info("Received deployment request - Reset baseline")
-    try:
-        task_id = deployer.start_task("reset-baseline")
-        background_tasks.add_task(deployer.deploy_reset_baseline, task_id)
-        return {
-            "status": "initiated",
-            "task_id": task_id,
-            "message": "Reset to bare-VM baseline started",
-            "engine": "ansible",
-            "playbook": "uninstall.yml",
-            "estimated_duration_minutes": 5,
-        }
-    except Exception as e:
-        logger.error(f"Error initiating reset-baseline: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to initiate reset-baseline: {str(e)}")
-
-
-@router.get("/rewind-plan")
-async def get_rewind_plan():
-    """Return the step-by-step plan for teardown/rewind/reset-baseline without executing anything."""
-    try:
-        return deployer.get_rewind_plan()
-    except Exception as e:
-        logger.error(f"Error retrieving rewind plan: {str(e)}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to retrieve rewind plan: {str(e)}")
-```
-
-### 7. Edit: `python-fastapi-mysql/tests/test_api.py`
-
-Same fixture shape as the other two services (`TestClient(app)` via a
-`client` fixture). **Do not** add a test that calls
-`client.post("/api/v1/deploy/teardown")` (or `/rewind`, `/reset-baseline`)
-directly — same reason as always: `TestClient` runs `BackgroundTasks`
-synchronously inside the request, which would genuinely shell out to
-`ansible-playbook` during `pytest`.
-
-```python
-def test_rewind_plan_endpoint(client):
-    """GET-only, no side effects, safe to call in CI."""
-    response = client.get("/api/v1/deploy/rewind-plan")
-    assert response.status_code == 200
-    data = response.json()
-    assert "teardown" in data and "rewind" in data and "reset-baseline" in data
-
-
-def test_deploy_rewind_sequence_stops_on_teardown_failure(monkeypatch):
-    """Rewind must not attempt site.yml if teardown itself fails."""
-    from app.deployer import AnsibleMysqlDeployer, SequenceStepError
-
-    deployer = AnsibleMysqlDeployer()
-    calls = []
-
-    def fake_run_playbook(playbook_name, tags=None, limit=None, extra_vars=None, skip_tags=None):
-        calls.append(playbook_name)
-        return {"success": False, "playbook": playbook_name, "stdout": "", "stderr": "boom"}
-
-    monkeypatch.setattr(deployer.ansible, "run_playbook", fake_run_playbook)
-
-    try:
-        deployer._run_rewind_sequence()
-        assert False, "expected SequenceStepError"
-    except SequenceStepError:
-        pass
-
-    assert calls == ["teardown.yml"]
-```
-
-### 8. Docs to update
-
-- [`mysql-fastapi-build-from-scratch.md`](mysql-fastapi-build-from-scratch.md)
-  **Part 9 — Rerun it**: replace the paragraph starting "There's no
-  teardown/rewind/reset-baseline playbook for this build yet" with a
-  pointer to this document, the same way the Oracle build guide's Part 9
-  now points at its own teardown/rewind doc.
-- Once a `python-fastapi-mysql/CHANGELOG.md`/`RUNBOOK.md` exist (they
-  don't yet) — add the teardown/rewind/reset-baseline addition there too.
-
-## Commands to run it yourself
-
-All from `python-fastapi-mysql/` unless noted, on VM1 (the controller).
-
-**1. Syntax-check the two new playbooks before touching real state:**
 ```bash
-cd python-fastapi-mysql
-ansible-playbook -i ansible/inventory/hosts.ini ansible/playbooks/teardown.yml --syntax-check
-ansible-playbook -i ansible/inventory/hosts.ini ansible/playbooks/uninstall.yml --syntax-check
+API=http://192.168.70.133:8002/api/v1/deploy
+curl -s $API/rewind-plan | jq
+curl -X POST $API/teardown          # level 1, ~40 s
+curl -X POST $API/full-repl         # rebuild, ~100 s
+curl -X POST $API/rewind            # level 1 + rebuild in one call, ~2 min
+curl -X POST $API/reset-baseline    # level 2, ~40 s
+curl -X POST $API/full-repl         # rebuild from bare VMs, ~2.5 min
+curl -s $API/history | jq '.executions[0] | {operation,status,error}'
 ```
 
-**2. Run the new pytest cases (pure/mocked, no real ansible-playbook calls):**
+In Swagger (http://192.168.70.133:8002/api/docs), use the same endpoints,
+each with no parameters.
+
+## Live results (2026-12-10)
+
+| Step | Result |
+|---|---|
+| `GET /rewind-plan` | ✅ teardown / rewind (teardown + 4 full-repl playbooks) / reset_baseline |
+| `teardown` | ✅ 40 s, both: 8.4.10, new UUIDs, `read_only=0/0`, `gtid_executed=[]`, schemas only `mysql,information_schema,performance_schema,sys`, users only `root` (+ system), `validate_password` installed |
+| `teardown` again | ✅ repeatable |
+| `full-repl` | ✅ 100 s, `topology: source=vm5` (fresh pair, defaults), one UUID in `gtid_executed` on both, 1 marker row, TLS, lag 0 |
+| `rewind` | ✅ 120 s (teardown 38 s, site 40 s, seed 25 s, replication 6 s, validate 4 s) |
+| `reset-baseline` | ✅ 40 s: no packages, no unit, port 3306 closed, no `mysql` user, API healthy. ⚠️ `percona-*.repo.bak` left behind, so the glob was widened |
+| `reset-baseline` again | ✅ repeatable, `changed=1` (the `.bak` files), repo dir clean |
+| **`full-repl` from bare** | ✅ **140 s** (site 97 s with the full package install, seed 19 s). The first bare build since topology detection was added |
+| `full-repl` rerun | ✅ `changed=0` (except validate's marker row), mysqld enabled, datadir `mysqld_db_t` |
+| Workbench user `dba` from Windows | ✅ both over TLS 1.3 (VM5 `read_only=0`, VM6 `1`) |
+
+## Verification by hand
+
 ```bash
-source .venv/bin/activate
-pytest tests/test_api.py -v -k "rewind"
+# after teardown (each host)
+sudo mysql -N -e "SELECT @@server_uuid, @@read_only, @@gtid_executed; SHOW DATABASES; SELECT user,host FROM mysql.user"
+# after reset-baseline (each host)
+rpm -qa | grep -iE '^(mysql|percona)'; systemctl status mysqld; id mysql; ls /var/lib/mysql /etc/my.cnf; sudo firewall-cmd --list-ports
 ```
 
-**3. Restart the API so the new routes register** (uvicorn `--reload` should pick up the file changes automatically, but if it doesn't):
-```bash
-# Ctrl+C the running uvicorn, then:
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8002
-```
+## Notes
 
-**4. Exercise each endpoint individually and watch the log:**
-```bash
-curl http://localhost:8002/api/v1/deploy/rewind-plan | jq
-curl -X POST http://localhost:8002/api/v1/deploy/teardown
-tail -f logs/ansible.log        # watch it run
-curl http://localhost:8002/api/v1/deploy/history | jq '.executions[0]'
-```
-
-**5. The real proof — reset to bare VM, then rebuild straight through with no manual fixes:**
-```bash
-# Wipe both VMs back to bare state
-curl -X POST http://localhost:8002/api/v1/deploy/reset-baseline
-tail -f logs/ansible.log     # wait for it to finish; check history for status=success
-curl http://localhost:8002/api/v1/deploy/history | jq '.executions[0]'
-
-# Rebuild everything in one call: install MySQL, snapshot+restore, start replication
-curl -X POST http://localhost:8002/api/v1/deploy/full-repl
-tail -f logs/ansible.log
-curl http://localhost:8002/api/v1/deploy/history | jq '.executions[0]'
-```
-
-**6. Independently verify replication is healthy** (don't just trust the playbook's own output):
-```bash
-# on vm6
-mysql -u root -p'<mysql_root_password>' -e "SHOW REPLICA STATUS\G" | grep -E "Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source"
-```
-Expect `Replica_IO_Running: Yes`, `Replica_SQL_Running: Yes`,
-`Seconds_Behind_Source: 0`.
-
-**7. Practice a mid-cycle rewind** (tear down replication only, keep MySQL installed on both hosts, retry from a clean primary):
-```bash
-curl -X POST http://localhost:8002/api/v1/deploy/rewind
-tail -f logs/ansible.log
-curl -X POST http://localhost:8002/api/v1/deploy/backup
-curl -X POST http://localhost:8002/api/v1/deploy/replication
-```
-
-## Verification checklist
-
-- [ ] `--syntax-check` passes on both new playbooks
-- [ ] New pytest cases pass, no real `ansible-playbook` subprocess triggered by them
-- [ ] `GET /rewind-plan` returns the three sections with no side effects
-- [ ] `POST /teardown` on a host with active replication succeeds; re-running it immediately after (nothing left to tear down) also succeeds (idempotency)
-- [ ] `POST /reset-baseline` leaves `systemctl status mysqld` reporting the unit as not-found/inactive and `/var/lib/mysql` gone on both VMs
-- [ ] `POST /full-repl` after `reset-baseline` reaches `Replica_IO_Running: Yes` / `Replica_SQL_Running: Yes` / `Seconds_Behind_Source: 0` with no manual SSH intervention
-- [ ] `POST /rewind` after working replication leaves vm5 with the `repl` user recreated and vm6 as a bare instance, confirmed via `mysql -e "SHOW REPLICA STATUS\G"` on vm6 returning empty (no configured source) and `mysql -e "SELECT user FROM mysql.user WHERE user='repl'"` on vm5 returning one row
+- **Workbench during level 1/2:** `dba` doesn't exist until the rebuild
+  recreates it, so the saved connections fail until then. After the rebuild
+  they work unchanged (same host, user and password).
+- **Teardown is always destructive** (`changed` on every run). That's
+  deliberate: it is a reset, not a convergence.
+- **After a rebuild, vm5 is the source again**, whatever the roles were
+  before.
